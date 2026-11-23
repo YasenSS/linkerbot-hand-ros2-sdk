@@ -12,7 +12,7 @@ from typing import Any, Protocol
 import rclpy
 from linkerbot_hand import HandDevice, HandSide, ValidationError
 from linkerbot_hand.discovery import DiscoveryCandidate, DiscoveryStatus
-from rcl_interfaces.msg import SetParametersResult
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.exceptions import InvalidHandle
 from rclpy.executors import (
     Executor,
@@ -93,6 +93,14 @@ class LinkerbotHandNode(LifecycleNode):
                 "transport_json": "",
             }
         declare_driver_parameters(self, defaults=identity_defaults)
+        channel = discovery_candidate.channel if discovery_candidate else None
+        for name, value in (
+            ("discovered_backend", channel.provider if channel else ""),
+            ("discovered_channel", channel.name if channel else ""),
+        ):
+            self.declare_parameter(
+                name, value, ParameterDescriptor(read_only=True), ignore_override=True
+            )
         if device_factory is not None:
             self._device_factory = device_factory
         elif discovery_candidate is not None:

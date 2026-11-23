@@ -106,6 +106,16 @@ def test_discovered_nodes_isolate_global_identity_rules_and_keep_ros_settings():
             "/o6r/linkerbot_hand",
         ]
         assert all(node.get_parameter("use_sim_time").value for node in nodes)
+        for node, hand in zip(nodes, selected):
+            assert (
+                node.get_parameter("discovered_channel").value
+                == hand.candidate.channel.name
+            )
+            assert (
+                node.get_parameter("discovered_backend").value
+                == hand.candidate.channel.provider
+            )
+            assert node.describe_parameter("discovered_channel").read_only
         builders = [DeviceBuilder(), DeviceBuilder()]
         for node, builder in zip(nodes, builders):
             node._device_factory = builder
