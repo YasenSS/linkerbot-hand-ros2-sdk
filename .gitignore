@@ -7,3 +7,6 @@ build/
 dist/
 install/
 log/
+
+node_modules/
+.venv-gui/

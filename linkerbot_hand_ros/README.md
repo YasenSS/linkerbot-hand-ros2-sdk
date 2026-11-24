@@ -24,7 +24,7 @@ build the packages and read device state.
 - [Seven-model ROS guide](docs/models.md): joint counts, speed/acceleration, current/torque and special operations.
 - [Commands and Python examples](docs/examples.md): publish targets, read settings and use a persistent client.
 - [Tactile fields](docs/force.md): matrices, normal/tangential fields, proximity and polling.
-- [O6 GUI](docs/gui.md): URDF preview and explicitly enabled hardware control.
+- [Web console](docs/gui.md): Multi-hand state, optional models and ROS control.
 
 ## ROS reference and integration
 

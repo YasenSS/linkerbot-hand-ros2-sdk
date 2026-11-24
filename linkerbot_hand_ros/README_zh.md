@@ -23,7 +23,7 @@
 - [七种型号的 ROS 用法](docs/zh/models.md)：关节数、速度/加速度、电流/转矩、特殊操作。
 - [命令与 Python 示例](docs/zh/examples.md)：发送目标、读取配置、接入常驻客户端。
 - [触觉字段](docs/zh/force.md)：点阵、法向/切向字段、接近数据及轮询。
-- [O6 图形界面](docs/zh/gui.md)：URDF 预览和显式启用的实机控制。
+- [Web 上位机](docs/zh/gui.md)：多手反馈、可选三维模型和 ROS 控制。
 
 ## ROS 参考与集成
 

@@ -21,12 +21,12 @@ fi
 
 mkdir -p /workspace/src/linkerbot-hand-ros /dependencies-src/transport /dependencies-src/hand
 # Work on container-local copies; mounted source trees remain read-only.
-tar -C /sources/ros --exclude='__pycache__' --exclude='*.egg-info' -cf - \
+tar -C /sources/ros --exclude='__pycache__' --exclude='node_modules' --exclude='*.egg-info' -cf - \
   linkerbot_hand_msgs linkerbot_hand_ros linkerbot_hand_gui tests pyproject.toml \
   README.md README_zh.md DEVELOPMENT.md | tar -C /workspace/src/linkerbot-hand-ros -xf -
 for dependency in transport hand; do
   tar -C "/sources/${dependency}" --exclude='.git' --exclude='.venv' \
-    --exclude='__pycache__' --exclude='*.egg-info' -cf - . \
+    --exclude='__pycache__' --exclude='node_modules' --exclude='*.egg-info' -cf - . \
     | tar -C "/dependencies-src/${dependency}" -xf -
 done
 python -m pip install -e '/dependencies-src/transport[all]' -e /dependencies-src/hand
@@ -44,5 +44,7 @@ ros2 pkg executables linkerbot_hand_gui
 ros2 interface show linkerbot_hand_msgs/msg/HandJointCommand
 
 cd src/linkerbot-hand-ros
-python -m pytest -q -ra linkerbot_hand_ros/tests linkerbot_hand_gui/test \
-  linkerbot_hand_msgs/test --junitxml=/tmp/hand-ros-tests.xml "$@"
+python -m pytest -q -ra linkerbot_hand_ros/tests linkerbot_hand_msgs/test \
+  --junitxml=/tmp/hand-ros-tests.xml "$@"
+python -m pytest -p asyncio --asyncio-mode=auto -q -ra linkerbot_hand_gui/test \
+  --junitxml=/tmp/hand-gui-tests.xml "$@"

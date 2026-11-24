@@ -19,7 +19,7 @@ RUN rosdep update --rosdistro "${ROS_DISTRO}" \
 
 RUN python3 -m venv --system-site-packages /venv \
     && /venv/bin/python -m pip install --upgrade pip \
-    && /venv/bin/python -m pip install --upgrade pytest
+    && /venv/bin/python -m pip install --upgrade pytest pytest-asyncio
 
 COPY tests/docker/verify.sh /usr/local/bin/verify-hand-ros
 ENTRYPOINT ["/bin/bash", "/usr/local/bin/verify-hand-ros"]
