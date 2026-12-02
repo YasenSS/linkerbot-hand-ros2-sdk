@@ -1,7 +1,7 @@
 import { finite, regionKey, regionPeak, tactileRegions } from './data';
 import type { Device, Joint } from './types';
 
-export type Trace = { key: string; field: string; finger: string; label: string; unit: string; matrix: boolean; sequence: string; points: { at: number; value: number | null }[] };
+export type Trace = { key: string; field: string; finger: string; label: string; unit: string; matrix: boolean; vectorMagnitude?: boolean; sequence: string; points: { at: number; value: number | null }[] };
 export function appendTactile(previous: Trace[], device: Device, now: number): Trace[] {
   const old = new Map(previous.map(trace => [trace.key, trace]));
   const regions = device.detail === false || !device.streams ? [] : tactileRegions(device);
@@ -17,7 +17,7 @@ export function appendTactile(previous: Trace[], device: Device, now: number): T
     // Display history: at most one point per new sample at Web display rate.
     // An invalid/disabled stream adds a gap, never a fictitious zero.
     if (before?.sequence !== sequence || (points.length > 0 && (value === null) !== (points.at(-1)?.value === null))) points.push({ at: now, value });
-    result.set(key, { key, field: regionKey(region), finger: region.finger, label: region.label, unit: region.unit, matrix: region.values.length>1 && region.rows>0 && region.columns>0 && region.rows*region.columns===region.values.length, sequence, points: points.slice(-220) });
+    result.set(key, { key, field: regionKey(region), finger: region.finger, label: region.label, unit: region.unit, vectorMagnitude: region.yuanChuPoints, matrix: region.values.length>1 && region.rows>0 && region.columns>0 && region.rows*region.columns===region.values.length, sequence, points: points.slice(-220) });
   }
   return [...result.values()].slice(0, 64);
 }

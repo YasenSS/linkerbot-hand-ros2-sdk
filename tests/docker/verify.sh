@@ -41,6 +41,8 @@ ros2 pkg prefix linkerbot_hand_msgs
 ros2 pkg prefix linkerbot_hand_ros
 ros2 pkg prefix linkerbot_hand_gui
 ros2 pkg executables linkerbot_hand_gui
+ros2 launch linkerbot_hand_ros hand.launch.py --show-args
+ros2 launch linkerbot_hand_gui hand_gui.launch.py --show-args
 ros2 interface show linkerbot_hand_msgs/msg/HandJointCommand
 
 cd src/linkerbot-hand-ros

@@ -27,10 +27,10 @@ export interface Matrix { finger_name: string; rows: number; columns: number; ra
 export interface TactileField { semantic: string; data_type: string; element_count: number; component_count: number; values: Reading[] }
 export interface Sensor {
   finger_name: string; selected_sensor: number; available: boolean; sensor_type: string;
-  descriptor: string; data_unit: string; requested_rows: number; requested_columns: number;
-  maximum_rows: number; maximum_columns: number; fields: TactileField[];
+  descriptor: string; data_unit: string; data_range?: number; requested_rows: number; requested_columns: number;
+  rectangle_fill?: boolean; maximum_rows: number; maximum_columns: number; fields: TactileField[];
 }
-export interface ForceSensor { sensor_name: string; present: boolean; raw: Reading[]; valid_values: boolean[]; unit: string }
+export interface ForceSensor { component_count?: number; sensor_name: string; present: boolean; raw: Reading[]; valid_values: boolean[]; unit: string }
 export interface Payload {
   meta: Meta; fingers?: Matrix[]; sensors?: Sensor[] | ForceSensor[];
   raw_unit?: string; raw?: Reading[]; channel_names?: string[];
@@ -55,6 +55,7 @@ export interface Device {
   history: { meta: Meta; raw: Reading[] }[]; history_overwritten: number; statuses: CommandStatus[];
 }
 export interface Region {
+  yuanChuPoints?: boolean; sensorType?: string; dataType?: string; sensorRange?: number; sensorUnit?: string;
   finger: string; label: string; field: string; source: string; values: Reading[]; rows: number; columns: number;
   valid: boolean; stale: boolean; unit: string; meta: Meta; note: string;
 }

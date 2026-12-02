@@ -25,7 +25,7 @@ export function TactileChart({ device, selected, finger }: {device:Device;select
   const values=points.map(p=>p.value).filter(finite), lower=Math.min(0,...values), upper=Math.max(1,...values);
   const matrix=selected.endsWith(':matrix') || traces.some(t=>t.matrix);
   const units=[...new Set(traces.map(t=>t.unit))];
-  return <section className="surface chart tactile-chart"><div className="surface-header"><h2>{matrix ? '点阵峰值原始值' : `触觉 ${selected.split(':')[1] || ''}`} · 最近 10 秒</h2><span className="muted">{units.join(' / ') || 'raw'}</span></div>
+  return <section className="surface chart tactile-chart"><div className="surface-header"><h2>{matrix ? '点阵峰值原始值' : selected.toLowerCase() === 'tactile_sensors:xyz' && traces.some(t => t.vectorMagnitude) ? '每指最大三轴模长' : `触觉 ${selected.split(':')[1] || ''}`} · 最近 10 秒</h2><span className="muted">{units.join(' / ') || 'raw'}</span></div>
     <svg viewBox="0 0 700 180" role="img" aria-label="最近十秒触觉曲线"><text x="3" y="25">{format(upper)}</text><text x="3" y="150">{format(lower)}</text><line x1="40" y1="150" x2="680" y2="150" stroke="#dce5e5"/>{traces.map((trace,index)=><path key={trace.key} d={linePath(trace.points.filter(p=>p.at>=now-10),now-10,now,lower,upper)} stroke={palette[index%palette.length]} fill="none" strokeWidth="2" />)}<text x="40" y="174">−10 s</text><text x="650" y="174">现在</text></svg>
     <div className="chart-legend">{traces.map((trace,index)=><span key={trace.key}><i style={{background:palette[index%palette.length]}}/>{trace.label}</span>)}</div>
     <p className="chart-caption">点阵取每指最大有效值，标量保持原值 · 页面观察历史，非总线全量记录 · 缺失或停止查询显示断点</p>

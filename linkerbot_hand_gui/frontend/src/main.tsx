@@ -1,4 +1,7 @@
 import { Component, lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { TactileFieldGuide } from './TactileFieldGuide';
+import { DirectionTrend } from './ForceDirection';
+import { YuanChuPoints } from './YuanChuPoints';
 import { createRoot } from 'react-dom/client';
 const ModelView = lazy(() => import('./ModelView'));
 import { ageText, color, connection, defaultTactileField, displayDevice, finite, format, jointLabel, protocol, regionKey, regionPeak, tactileRegions, title } from './data';
@@ -195,17 +198,21 @@ function Controls({ device, connected, send, notify, finger, percent, setFinger,
   </section>;
 }
 
-function RegionCard({ region, minimum, maximum }: { region: Region; minimum: number; maximum: number }) {
+function RegionCard({ region, summary, history, minimum, maximum }: { history: Device['tactile_history']; region: Region; summary: Region[]; minimum: number; maximum: number }) {
   const peak = regionPeak(region), shaped = region.rows > 0 && region.columns > 0 && region.rows * region.columns === region.values.length;
   const status = !region.valid ? '无可用数据' : region.stale ? '数据已过期' : '有效样本';
+  const direction = [region, ...summary].find(s => s.field.toLowerCase() === 'fds' && s.values.length === 1);
   return <article className="surface sensor-card">
     <div className="sensor-heading"><strong>{region.label} · {region.field}</strong><span className={`badge ${region.valid && !region.stale ? 'good' : 'warm'}`}>{status}</span></div>
-    {region.values.length === 1 ? <div className="scalar" style={{ borderColor: color(peak, minimum, maximum) }}>{format(region.values[0])}<small>{region.unit}</small></div>
+    {region.yuanChuPoints ? <YuanChuPoints region={region} /> : region.values.length === 1 ? <div className="scalar" style={{ borderColor: color(peak, minimum, maximum) }}>{format(region.values[0])}<small>{region.unit}</small></div>
       : shaped && region.values.length <= 4096 ? <div className="taxels" style={{ gridTemplateColumns: `repeat(${region.columns}, minmax(0, 1fr))` }} role="img" aria-label={`${region.label} ${region.rows} 行 ${region.columns} 列点阵`}>
         {region.values.map((value, index) => <span key={index} style={{ background: color(region.valid && !region.stale ? value : null, minimum, maximum) }} title={`[${Math.floor(index / region.columns)}, ${index % region.columns}] ${format(value)} ${region.unit}${finite(value) && (value > maximum || value < minimum) ? ' · 超出色阶' : ''}`} />)}</div>
       : <div className="vector">{region.values.length ? region.values.map(format).join(', ') : '—'}</div>}
-    <div className="sample-meta"><span>{shaped ? `${region.rows} × ${region.columns}` : `${region.values.length} 个值`}</span><span>{region.unit}</span><span>序号 {region.meta.sequence}</span></div>
+    {direction && <DirectionTrend region={direction} history={history} />}
+    {summary.length > 0 && <dl className="finger-summary">{summary.map(s => <div key={s.field}><dt>{s.field}</dt><dd>{s.valid && !s.stale ? format(s.values[0]) : '—'} {s.unit}</dd></div>)}</dl>}
+    <div className="sample-meta"><span>{region.yuanChuPoints ? '19 个三轴测点' : shaped ? `${region.rows} × ${region.columns}` : `${region.values.length} 个值`}</span><span>{region.unit}</span><span>序号 {region.meta.sequence}</span></div>
     <p className="muted sensor-note" title={region.note}>{region.note}</p>
+    <TactileFieldGuide region={region} summary={summary} />
   </article>;
 }
 
@@ -263,7 +270,9 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
       <div className={`overview-grid ${modelVisible ? '' : 'without-model with-angle-chart'}`}>{modelVisible && <ModelBoundary key={device.model.urdf_url + ':' + device.model.revision}><Suspense fallback={<section className="surface">加载三维组件…</section>}><ModelView device={device} regions={picked} heat={heat && heatAllowed} minimum={minimum} maximum={maximum} /></Suspense></ModelBoundary>}<Controls finger={finger} percent={percent} setFinger={setFinger} setPercent={setPercent} key={`${device.id}:${device.epoch}:${connected}:${device.ready}`} device={device} connected={connected} send={send} notify={notify} />{!modelVisible && <AngleChart device={device} percent={percent} finger={finger} />}</div>
       <div className="lower-grid">{modelVisible && <AngleChart device={device} percent={percent} finger={finger} />}<StatusPanel device={device} /></div>
     </div>}
-    {tab === 'tactile' && <div id="panel-tactile" role="tabpanel" aria-labelledby="tab-tactile"><TactileChart device={device} selected={selected} finger={finger} /><div className="sensor-grid">{picked.map((r, i) => <RegionCard key={`${r.finger}:${r.field}:${i}`} region={r} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
+    {tab === 'tactile' && <div id="panel-tactile" role="tabpanel" aria-labelledby="tab-tactile"><TactileChart device={device} selected={selected} finger={finger} /><div className="sensor-grid">{picked.map((r, i) => <RegionCard history={device.tactile_history} key={`${r.finger}:${r.field}:${i}`} region={r} summary={regions.filter(s => s.source === 'tactile_sensors' && s.finger === r.finger && s.values.length === 1 && (
+        (r.yuanChuPoints && ['xs','ys','zs','t'].includes(s.field.toLowerCase())) ||
+        (r.source === 'tactile_sensors' && r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
     {tab === 'diagnostics' && <Diagnostics device={device} />}
     {tab === 'info' && <div id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl><dt>设备端点</dt><dd>{device.id}</dd><dt>连接代次</dt><dd>{device.generation ?? '尚无有效样本'}</dd><dt>能力版本</dt><dd>{device.capabilities?.revision || '—'}</dd><dt>序列号</dt><dd>{device.capabilities?.identity.serial_number || '未提供'}</dd><dt>传感器型号</dt><dd>{device.capabilities?.identity.sensor_variant || '未提供'}</dd><dt>协议</dt><dd>{protocol(device)}</dd><dt>模型来源</dt><dd>{device.model.revision || '该型号暂缺官方模型'}</dd></dl><details><summary>查看驱动配置与完整能力</summary><pre>{JSON.stringify({ connection: device.connection, capabilities: device.capabilities }, null, 2)}</pre></details><p className="footnote">轮询频率可在本页查询配置中修改；刷新状态只更新当前设备视图，SDK 模式重新扫描需重启服务。暂停发送仅阻止本控制台的新目标，无法撤回已发送指令。</p></section></div>}
   </>;

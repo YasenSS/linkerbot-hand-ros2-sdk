@@ -32,3 +32,6 @@ Ubuntu 22.04 使用 ROS 2 Humble，Ubuntu 24.04 使用 Jazzy；依赖和本仓�
 [更新源码](linkerbot_hand_ros/docs/zh/update.md)
 
 运行 `ros2 launch linkerbot_hand_gui hand_gui.launch.py` 打开[Web 上位机](linkerbot_hand_ros/docs/zh/gui.md)。
+
+
+本分支驱动搭配 Python SDK 的 `feat/yuanchu-web-only` 分支使用。更新消息定义后重新构建，并在驱动端和 GUI 端加载同一套工作空间。Humble 的 Web GUI 通过 `state/tactile_sensors` 获取聚合触觉数据，Jazzy 还可订阅通过消息类型哈希校验的独立力字段话题。

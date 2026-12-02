@@ -71,7 +71,7 @@ export function defaultTactileField(regions: Region[], requested: string): strin
   const candidates = usable.length ? usable : regions;
   const chosen = candidates.find(r => ['matrix', 'fn', 'fns', 'force'].includes(r.field.toLowerCase())
     && r.rows > 0 && r.columns > 0 && r.values.length > 1 && r.rows * r.columns === r.values.length)
-    || candidates.find(r => r.field.toLowerCase() === 'fn') || candidates[0];
+    || candidates.find(r => r.yuanChuPoints) || candidates.find(r => r.field.toLowerCase() === 'fn') || candidates[0];
   return chosen ? regionKey(chosen) : '';
 }
 
@@ -90,7 +90,7 @@ export function tactileRegions(device: Device): Region[] {
     for (const item of sensor.fields) {
       const scalar = item.element_count === 1 && item.component_count === 1 && item.values.length === 1;
       const rows = sensor.requested_rows, columns = sensor.requested_columns;
-      const shaped = item.component_count === 1 && rows > 0 && columns > 0
+      const shaped = sensor.rectangle_fill !== false && item.component_count === 1 && rows > 0 && columns > 0
         && rows * columns === item.element_count && item.values.length === item.element_count;
       const force = device.streams[`force_${item.semantic.toLowerCase()}`];
       const fieldSensor = (force?.data.sensors as ForceSensor[] | undefined)?.find(s => s.sensor_name === sensor.finger_name);
@@ -98,9 +98,13 @@ export function tactileRegions(device: Device): Region[] {
       // A projected per-field unit is usable only for the same physical sample.
       const unit = sameSample(force?.data.meta, descriptor.data.meta) ? fieldSensor?.unit || 'raw' : 'raw';
       result.push({ finger: sensor.finger_name, label: fingerNames[sensor.finger_name] || sensor.finger_name,
+        sensorType: sensor.sensor_type, dataType: item.data_type.toUpperCase(),
+        sensorRange: sensor.data_range, sensorUnit: sensor.data_unit,
+        yuanChuPoints: sensor.sensor_type === 'TSSP_YC' && item.semantic.toLowerCase() === 'xyz'
+          && item.element_count === 19 && item.component_count === 3 && item.values.length === 57,
         field: item.semantic, source: 'tactile_sensors', values: item.values, rows: shaped ? rows : scalar ? 1 : 0,
         columns: shaped ? columns : scalar ? 1 : 0, valid: sensor.available && descriptor.data.meta.valid && item.values.length > 0,
-        stale: descriptor.stale, unit, meta: descriptor.data.meta,
+        stale: descriptor.stale, unit: item.semantic.toLowerCase() === 't' && device.capabilities?.identity.model.toUpperCase() === 'O30' ? '℃' : unit, meta: descriptor.data.meta,
         note: `${sensor.sensor_type} · ${item.data_type} · ${scalar ? '单值' : shaped ? '点阵' : '字段向量'} · ${sensor.descriptor}` });
     }
     if (!sensor.available || sensor.fields.length === 0) {
@@ -115,7 +119,7 @@ export function tactileRegions(device: Device): Region[] {
     const field = name.slice(6);
     for (const sensor of ((stream.data as Payload).sensors || []) as ForceSensor[]) {
       // Only collapse a verified duplicate representation, never independent reads.
-      const values = sensor.raw.map((v, i) => sensor.valid_values[i] ? v : null);
+      const values = sensor.raw.map((v, i) => sensor.valid_values[Math.floor(i / (sensor.component_count || 1))] ? v : null);
       if (result.some(r => r.finger === sensor.sensor_name && r.field.toLowerCase() === field
         && sameSample(r.meta, stream.data.meta) && r.valid === (stream.data.meta.valid && sensor.present)
         && r.stale === stream.stale && r.values.length === values.length
@@ -139,6 +143,14 @@ export function tactileRegions(device: Device): Region[] {
 
 export function regionPeak(region: Region): number | null {
   if (!region.valid || region.stale) return null;
+  if (region.yuanChuPoints) {
+    const magnitudes: number[] = [];
+    for (let i = 0; i < region.values.length; i += 3) {
+      const [x, y, z] = region.values.slice(i, i + 3);
+      if (finite(x) && finite(y) && finite(z)) magnitudes.push(Math.hypot(x, y, z));
+    }
+    return magnitudes.length ? Math.max(...magnitudes) : null;
+  }
   const values = region.values.filter(finite);
   return values.length ? Math.max(...values) : null;
 }

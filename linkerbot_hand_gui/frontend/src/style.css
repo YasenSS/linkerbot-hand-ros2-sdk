@@ -130,3 +130,15 @@
   }
   .joint-number { width: 100%; }
 }
+.finger-summary {display:flex;flex-wrap:wrap;gap:1em}.finger-summary dd {margin:0;font-variant-numeric:tabular-nums}
+
+.field-guide { margin-top: .65rem; }
+.field-guide summary { cursor: pointer; font-weight: 600; }
+.field-guide dl > div { margin: .65rem 0; }
+.field-guide dt { font-weight: 600; }
+.field-guide dd { margin: .15rem 0 0; }
+
+.direction-trend, .xy-direction { margin: .65rem 0; }
+.direction-trend svg { display: block; width: 100%; max-height: 6rem; }
+.xy-direction { display: flex; align-items: center; gap: .75rem; }
+.xy-direction svg { flex: 0 0 96px; }

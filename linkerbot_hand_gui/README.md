@@ -23,3 +23,9 @@ python /opt/ros/"$ROS_DISTRO"/bin/ros2 launch linkerbot_hand_ros multi_hand.laun
 ```
 
 开发前端时，在 frontend/ 下执行 npm ci、npm test 和 npm run build，再重新构建 ROS 包。
+
+## 查看触觉数据
+
+在设备列表选中目标手，打开触觉面板并启用触觉查询。使用已有驱动时，请在同一 ROS 域单独启动 Web 上位机。MiniCAN FD 的连接和采集参数见 [O30 触觉教程](../linkerbot_hand_ros/docs/zh/yuanchu.md)。
+
+元触 `TSSP_YC` 提供每指 19 个 XYZ 点和设备上报的各轴合力。华威科面板按设备描述符显示 `fn` 阵列及可用的标量字段。选择手指和测点可核对对应数据。未显示数据时，可用 `ros2 topic list -t` 查找目标驱动的 `state/tactile_sensors`，再用 `ros2 topic hz` 检查该话题是否持续发布。

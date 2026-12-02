@@ -226,8 +226,23 @@ class HandCommandClient:
 
         This performs no device I/O. Read values from state/force_<name>.
         """
-        if name not in {"fn", "fns", "ft", "fts", "fd", "fds", "px"}:
-            raise ValueError("force field must be fn/fns/ft/fts/fd/fds/px")
+        if name not in {
+            "fn",
+            "fns",
+            "ft",
+            "fts",
+            "fd",
+            "fds",
+            "px",
+            "xyz",
+            "xs",
+            "ys",
+            "zs",
+            "t",
+        }:
+            raise ValueError(
+                "force field must be fn/fns/ft/fts/fd/fds/px/xyz/xs/ys/zs/t"
+            )
         with self._condition:
             self._require_alive()
             if self._capabilities is None:

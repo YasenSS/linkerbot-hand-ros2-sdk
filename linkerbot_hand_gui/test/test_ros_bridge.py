@@ -3,13 +3,14 @@
 import asyncio
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import rclpy
 from aiohttp.test_utils import TestClient, TestServer
 from diagnostic_msgs.msg import DiagnosticArray, DiagnosticStatus, KeyValue
 from linkerbot_hand import get_declared_capabilities
 from linkerbot_hand_gui.assets import package_share
-from linkerbot_hand_gui.ros_bridge import RosRuntime
+from linkerbot_hand_gui.ros_bridge import Binding, RosBridge, RosRuntime
 from linkerbot_hand_gui.server import create_app
 from linkerbot_hand_gui.store import StateStore
 from linkerbot_hand_ros.conversion import capabilities_to_message
@@ -32,6 +33,20 @@ from linkerbot_hand_msgs.msg import (
     HandTactileSensorState,
     SampleMetadata,
 )
+
+
+def test_force_stream_without_endpoint_hash_is_skipped():
+    binding = Binding("test", None)
+    warnings = []
+    bridge = SimpleNamespace(
+        force_type_hash="local-hash",
+        get_publishers_info_by_topic=lambda topic: [SimpleNamespace()],
+        get_logger=lambda: SimpleNamespace(warning=warnings.append),
+    )
+    RosBridge._refresh_force_streams(bridge, "/hand", binding, {"/hand/state/force_fn"})
+    assert binding.incompatible_force_topics == {"force_fn"}
+    assert not binding.force_subscriptions
+    assert len(warnings) == 1
 
 
 class TestDriver(LifecycleNode):

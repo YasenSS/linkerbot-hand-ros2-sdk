@@ -31,6 +31,7 @@ def test_parameter_observation_started_before_switch_cannot_overwrite_it():
 
     future = Future()
     binding = Binding("test", None)
+    binding.declared_parameters = frozenset()
     binding.parameters = SimpleNamespace(
         service_is_ready=lambda: True, call_async=lambda _: future
     )
@@ -39,6 +40,7 @@ def test_parameter_observation_started_before_switch_cannot_overwrite_it():
     device.connection = {"angles_hz": 0, "force_hz": 0}
     bridge = SimpleNamespace(bindings={"/test": binding}, store=store)
     RosBridge._read_parameters(bridge, "/test", binding)
+    assert binding.pending is future
     binding.settings_revision += 1
     future.set_result(SimpleNamespace(values=[]))
     assert device.connection == {"angles_hz": 0, "force_hz": 0}
@@ -102,7 +104,7 @@ def test_incomplete_parameter_read_cannot_write_rates(count):
         )
 
     bridge = SimpleNamespace(_call_parameters=read)
-    binding = SimpleNamespace(parameters=object())
+    binding = SimpleNamespace(parameters=object(), declared_parameters=frozenset())
     with pytest.raises(RuntimeError, match="参数数量"):
         RosBridge._apply_polling(bridge, binding, True, True)
     assert calls == [binding.parameters]

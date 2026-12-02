@@ -49,7 +49,9 @@ ROS 不提供模式切换或自动保存 Flash 服务。
 ## MiniCANFD
 
 安装厂商驱动及与进程位数匹配的动态库：Linux 为 `libcanbus.so`，Windows 为 `HCanbus.dll`。
-ROS 和 SDK 不分发厂商库。O6（`protocol:=hop`）、O20、L30、O30 可使用手工 `vendor_canfd` 后端：
+`linkerbot-transport` 默认从系统查找厂商库。若安装在自定义位置，可将 `LINKERBOT_CANFD_LIB` 设为动态库文件的完整路径。
+
+O6（`protocol:=hop`）、O20、L30、O30 可使用手工 `vendor_canfd` 后端：
 
 ```bash
 ros2 launch linkerbot_hand_ros hand.launch.py \

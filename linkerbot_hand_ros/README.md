@@ -44,3 +44,5 @@ build the packages and read device state.
 Use the connected device's capabilities for joint order, ranges and interface support.
 Acceptance, dispatch, protocol acknowledgement and mechanical arrival are separate stages;
 arrival requires valid feedback from the current connection generation.
+
+O30 YuanChu XYZ fields and existing TASHAN/JZG topics, units and polling are described in [the tactile integration guide (Chinese)](docs/zh/yuanchu.md). Rebuild all message consumers after updating `ForceSensorValue` (`element_count` and `component_count` are new).
