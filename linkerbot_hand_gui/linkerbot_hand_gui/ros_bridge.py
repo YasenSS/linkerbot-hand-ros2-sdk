@@ -31,7 +31,7 @@ from linkerbot_hand_msgs.msg import (
     HandTactileState,
     HandTelemetry,
 )
-from linkerbot_hand_msgs.srv import SubmitCommand
+from linkerbot_hand_msgs.srv import ConfigureCAN, SubmitCommand
 
 from .wire import to_wire
 
@@ -94,6 +94,7 @@ class WebCommandClient(HandCommandClient):
 class Binding:
     signature: str
     operation_clients: dict = field(default_factory=dict, init=False)
+    can_settings: object = field(default=None, init=False)
     operation_ids: dict = field(default_factory=dict, init=False)
     operation_cache: deque = field(default_factory=lambda: deque(maxlen=64), init=False)
     operation_lock: object = field(default_factory=threading.Lock, init=False)
@@ -279,6 +280,14 @@ class RosBridge(Node):
             on_status_batch=statuses,
         )
         binding = Binding(signature, client)
+        def configure_can(action, mode, brs, save, serial):
+            response = self._call_parameters(binding, binding.can_settings,
+                ConfigureCAN.Request(action=action, mode=mode, brs=brs, save=save, serial_number=serial), timeout=12.0)
+            if not response.success:
+                raise RuntimeError(response.message)
+            return to_wire(response)
+
+        client.configure_can = configure_can
         client.submit_operation = lambda action: self._operate_device(
             root, binding, action
         )
@@ -292,6 +301,7 @@ class RosBridge(Node):
             raise
         self.bindings[root] = binding
         try:
+            binding.can_settings = self.create_client(ConfigureCAN, f'{root}/can_configuration')
             for kind, topic, stream, qos in _STREAMS:
                 binding.subscriptions.append(
                     self.create_subscription(
@@ -491,7 +501,7 @@ class RosBridge(Node):
         binding.pending.add_done_callback(complete)
 
     @staticmethod
-    def _call_parameters(binding, client, request):
+    def _call_parameters(binding, client, request, timeout=2.0):
         with binding.settings_lock:
             if binding.closed:
                 raise RuntimeError("设备连接已关闭")
@@ -500,7 +510,7 @@ class RosBridge(Node):
             future = client.call_async(request)
         done = threading.Event()
         future.add_done_callback(lambda _: done.set())
-        deadline = time.monotonic() + 2.0
+        deadline = time.monotonic() + timeout
         while not done.wait(0.05):
             if binding.closed or time.monotonic() >= deadline:
                 break
@@ -623,6 +633,8 @@ class RosBridge(Node):
                 self.destroy_client(binding.setter)
             for operation_client in binding.operation_clients.values():
                 self.destroy_client(operation_client)
+            if binding.can_settings is not None:
+                self.destroy_client(binding.can_settings)
             binding.client.destroy()
 
     def close(self):

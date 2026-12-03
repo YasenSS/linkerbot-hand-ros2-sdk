@@ -12,6 +12,7 @@ import logoUrl from './assets/linkerbot-logo.png';
 import { mergeState } from './state';
 import { LiveTargets } from './liveTargets';
 import { AngleChart, TactileChart, ModelManager, Diagnostics, FrequencySettings } from './Panels';
+import { CANSettings, type CANState } from './CANSettings';
 import { actualRates, fromPercent, toPercent } from './trends';
 
 class ModelBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
@@ -20,7 +21,7 @@ class ModelBoundary extends Component<{ children: ReactNode }, { failed: boolean
   render() { return this.state.failed ? <section className="surface model-help">三维组件加载失败，控制与数据仍可使用。可关闭模型后重新打开。</section> : this.props.children; }
 }
 
-interface Result { ok: boolean; error?: string; values?: number[]; user_sequence?: string; request_id: number }
+interface Result { ok: boolean; error?: string; values?: number[]; user_sequence?: string; request_id: number; can?: CANState }
 type Send = (device: Device, action: string, fields?: Record<string, unknown>) => Promise<Result>;
 
 function useGateway() {
@@ -75,7 +76,7 @@ function useGateway() {
   const send: Send = useCallback((device, action, fields = {}) => new Promise(resolve => {
     const ws = socket.current, request_id = ++counter.current;
     if (ws?.readyState !== WebSocket.OPEN || !nonce.current) { resolve({ ok: false, request_id, error: '控制台连接未就绪' }); return; }
-    const timer = setTimeout(() => { pending.current.delete(request_id); resolve({ ok: false, request_id, error: '未收到发送结果，请检查状态；本次操作不重发' }); }, ['polling','enable','disable'].includes(action) ? 5000 : 2500);
+    const timer = setTimeout(() => { pending.current.delete(request_id); resolve({ ok: false, request_id, error: '未收到发送结果，请检查状态；本次操作不重发' }); }, action === 'can_configuration' ? 15000 : ['polling','enable','disable'].includes(action) ? 5000 : 2500);
     pending.current.set(request_id, { resolve, timer });
     ws.send(JSON.stringify({ nonce: nonce.current, request_id, device: device.id, epoch: device.epoch, generation: device.generation, action, ...fields }));
   }), []);
@@ -274,6 +275,7 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
         (r.yuanChuPoints && ['xs','ys','zs','t'].includes(s.field.toLowerCase())) ||
         (r.source === 'tactile_sensors' && r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
     {tab === 'diagnostics' && <Diagnostics device={device} />}
+    {tab === 'info' && device.capabilities?.identity.protocol_name.toLowerCase().includes('hop') && <CANSettings key={`${device.id}:${device.epoch}:${device.generation}`} device={device} connected={connected} send={send} />}
     {tab === 'info' && <div id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl className="device-info-grid">
       {[
         ['设备端点', device.id], ['当前协议', protocol(device)],

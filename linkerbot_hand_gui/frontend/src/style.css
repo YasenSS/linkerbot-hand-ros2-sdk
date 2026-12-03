@@ -21,6 +21,15 @@
 .button:not(:disabled):active{background:#c4e6f2}
 .button.subtle{background:transparent;color:#111827}
 .button.danger{background:#fff4f3;color:#9e3030}
+.button.can-brs{background:#e9f6ed;border-color:#aed4ba;color:#225e37}
+.button.can-mode{background:#f2edfb;border-color:#cebee7;color:#54377c}
+.can-mode-control { position: relative; display: inline-flex; }
+.can-mode-control[tabindex] { cursor: not-allowed; }
+.can-mode-control[tabindex] button { pointer-events: none; }
+.can-mode-control [role="tooltip"] { display: none; position: absolute; bottom: calc(100% + 4px); left: 0; z-index: 2; width: max-content; max-width: 16em; padding: 5px 9px; border-radius: 5px; background: #243640; color: white; font-size: 12px; }
+.can-mode-control:is(:hover, :focus-visible) [role="tooltip"] { display: block; }
+.button.can-save{background:#fff1d9;border-color:#e5c58e;color:#754a0a}
+.button:is(.can-brs,.can-mode,.can-save):enabled:hover{filter:brightness(.96)}
 @media(min-width:1101px){
   .brand img{display:block;width:142px;height:auto;max-height:42px;object-fit:contain}
   .sidebar-title h2,.count,.device-item strong,.device-item small,.heading-metadata label,
