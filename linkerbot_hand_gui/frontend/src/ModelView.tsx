@@ -188,6 +188,7 @@ export default function ModelView({ device, regions, minimum, maximum, heat }: {
           if (current.heat) for (const region of current.regions) {
             const pad = pads.get(region.finger);
             if (pad && paintPad(pad, region, current.minimum, current.maximum)) continue;
+            if (current.device.capabilities?.identity.model.toUpperCase() === 'O6') continue;
             const peak = regionPeak(region);
             for (const material of regionMaterials.get(region.finger) || []) {
               if ('color' in material && material.color instanceof THREE.Color) material.color.set(color(peak, current.minimum, current.maximum));

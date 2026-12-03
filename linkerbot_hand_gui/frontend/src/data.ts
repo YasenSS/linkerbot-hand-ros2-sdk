@@ -90,7 +90,10 @@ export function tactileRegions(device: Device): Region[] {
     for (const item of sensor.fields) {
       const scalar = item.element_count === 1 && item.component_count === 1 && item.values.length === 1;
       const rows = sensor.requested_rows, columns = sensor.requested_columns;
-      const shaped = sensor.rectangle_fill !== false && item.component_count === 1 && rows > 0 && columns > 0
+      const fullO6Pad = device.capabilities?.identity.model.toUpperCase() === 'O6'
+        && sensor.sensor_type === 'TSSP_HWK' && item.semantic.toLowerCase() === 'fn'
+        && rows === sensor.maximum_rows && columns === sensor.maximum_columns;
+      const shaped = (sensor.rectangle_fill !== false || fullO6Pad) && item.component_count === 1 && rows > 0 && columns > 0
         && rows * columns === item.element_count && item.values.length === item.element_count;
       const force = device.streams[`force_${item.semantic.toLowerCase()}`];
       const fieldSensor = (force?.data.sensors as ForceSensor[] | undefined)?.find(s => s.sensor_name === sensor.finger_name);
@@ -124,8 +127,13 @@ export function tactileRegions(device: Device): Region[] {
         && sameSample(r.meta, stream.data.meta) && r.valid === (stream.data.meta.valid && sensor.present)
         && r.stale === stream.stale && r.values.length === values.length
         && r.values.every((v, i) => v === values[i]))) continue;
+      const layout = device.capabilities?.identity.model.toUpperCase() === 'O6' && field === 'fn'
+        && sensor.component_count === 1 && descriptor?.data.meta.connection_generation === stream.data.meta.connection_generation
+        ? result.find(region => region.source === 'tactile_sensors' && region.field.toLowerCase() === field
+          && region.finger === sensor.sensor_name && region.rows * region.columns === values.length && values.length > 1)
+        : undefined;
       result.push({ finger: sensor.sensor_name, label: fingerNames[sensor.sensor_name] || sensor.sensor_name,
-        field, source: name, values, rows: 0, columns: 0,
+        field, source: name, values, rows: layout?.rows ?? 0, columns: layout?.columns ?? 0,
         valid: stream.data.meta.valid && sensor.present, stale: stream.stale,
         unit: sensor.unit || 'raw', meta: stream.data.meta, note: stream.data.meta.origin === 5 ? '命令缓存' : '独立字段样本' });
     }

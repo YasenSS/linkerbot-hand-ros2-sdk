@@ -5,6 +5,18 @@ import type { Device, Meta } from './types';
 const meta: Meta = { sequence: '18446744073709551615', connection_generation: '4', age_s: 0, valid: true, stale: false, origin: 1, within_declared_range: true, collected_at: { sec: 1, nanosec: 0 } };
 function device(streams: Device['streams']): Device { return { streams } as Device; }
 describe('tactile projection', () => {
+  it('renders the full O6 HWK Fn pad even with rectangle fill disabled', () => {
+    const values = Array.from({ length: 40 }, (_, index) => index);
+    const sample = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: [{
+      finger_name: 'thumb', available: true, sensor_type: 'TSSP_HWK', rectangle_fill: false,
+      requested_rows: 10, maximum_rows: 10, requested_columns: 4, maximum_columns: 4,
+      fields: [{ semantic: 'Fn', values, element_count: 40, component_count: 1, data_type: 'U8' }],
+    } as never] } } });
+    sample.capabilities = { identity: { model: 'O6' } } as Device['capabilities'];
+    expect(tactileRegions(sample)[0]).toMatchObject({ rows: 10, columns: 4, values });
+    values.pop();
+    expect(tactileRegions(sample)[0]).toMatchObject({ rows: 0, columns: 0 });
+  });
   it('keeps O30 Fn/Ft/Fd/Px as four scalar fields without making taxels', () => {
     const d = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: [{ finger_name: 'index', available: true, sensor_type: 'TASHAN_GATHER', selected_sensor: 0, data_unit: 'N', descriptor: 'Fn_F32_1;Ft_F32_1;Fd_U16_1;Px_U32_1', requested_rows: 6, requested_columns: 12, maximum_rows: 6, maximum_columns: 12, fields: ['Fn', 'Ft', 'Fd', 'Px'].map(semantic => ({ semantic, values: [0], element_count: 1, component_count: 1, data_type: 'F32' })) }] } } });
     const regions = tactileRegions(d);
