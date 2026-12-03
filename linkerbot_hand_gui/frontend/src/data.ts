@@ -23,9 +23,21 @@ export function format(value: unknown): string { return finite(value) ? Number(v
 export function ageText(value: number | null | undefined) { return finite(value) ? `${Math.round(value * 1000)} ms` : '未收到'; }
 export function protocol(device: Device) {
   const transport = device.capabilities?.transport.kind;
-  const name = device.capabilities?.identity.protocol_name || device.connection.protocol;
+  const name = (device.capabilities?.identity.protocol_name || device.connection.protocol || '').trim().toUpperCase();
   const label = transport === 'can_fd' ? 'CAN FD' : transport === 'can' ? 'CAN' : transport || '—';
-  return name ? `${label} / ${name.toUpperCase()}` : label;
+  if (!transport) return '—';
+  if (name === 'HOP') return `HOP ${label}`;
+  return name && name !== 'LEGACY' && name !== 'AUTO' ? `${label} / ${name}` : label;
+}
+export function sensorModel(device: Device) {
+  const sample = device.streams.tactile_sensors?.data;
+  const models = new Set<string>();
+  if (sample?.meta.valid && sample.meta.connection_generation === device.generation) {
+    for (const sensor of sample.sensors || []) {
+      if ('sensor_type' in sensor && sensor.available && sensor.sensor_type) models.add(sensor.sensor_type);
+    }
+  }
+  return [...models].join('、') || device.capabilities?.identity.sensor_variant || '未提供';
 }
 export function connection(device: Device): string {
   const transport = device.connection.transport;

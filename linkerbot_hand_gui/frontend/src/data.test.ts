@@ -1,9 +1,21 @@
 import { describe, expect, it } from 'vitest';
-import { color, defaultTactileField, displayDevice, regionKey, regionPeak, tactileRegions } from './data';
+import { color, defaultTactileField, displayDevice, protocol, regionKey, regionPeak, sensorModel, tactileRegions } from './data';
 import type { Device, Meta } from './types';
 
 const meta: Meta = { sequence: '18446744073709551615', connection_generation: '4', age_s: 0, valid: true, stale: false, origin: 1, within_declared_range: true, collected_at: { sec: 1, nanosec: 0 } };
 function device(streams: Device['streams']): Device { return { streams } as Device; }
+describe('device identity', () => {
+  it.each([['legacy', 'can', 'CAN'], ['legacy', 'can_fd', 'CAN FD'], ['HOP', 'can', 'HOP CAN'], ['HOP', 'can_fd', 'HOP CAN FD']])('shows %s on %s', (name, kind, expected) => {
+    expect(protocol({ capabilities: { identity: { protocol_name: name }, transport: { kind } } } as Device)).toBe(expected);
+  });
+  it('uses available sensor types from the current connection', () => {
+    const current = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: ['TSSP_YC', 'TSSP_YC', 'HUAWEIKE'].map(sensor_type => ({ sensor_type, available: true } as never)) } } });
+    current.generation = '4';
+    expect(sensorModel(current)).toBe('TSSP_YC、HUAWEIKE');
+    current.generation = '5';
+    expect(sensorModel(current)).toBe('未提供');
+  });
+});
 describe('tactile projection', () => {
   it('renders the full O6 HWK Fn pad even with rectangle fill disabled', () => {
     const values = Array.from({ length: 40 }, (_, index) => index);

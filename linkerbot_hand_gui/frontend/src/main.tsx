@@ -4,7 +4,7 @@ import { DirectionTrend } from './ForceDirection';
 import { YuanChuPoints } from './YuanChuPoints';
 import { createRoot } from 'react-dom/client';
 const ModelView = lazy(() => import('./ModelView'));
-import { ageText, color, connection, defaultTactileField, displayDevice, finite, format, jointLabel, protocol, regionKey, regionPeak, tactileRegions, title } from './data';
+import { ageText, color, connection, defaultTactileField, displayDevice, finite, format, jointLabel, protocol, regionKey, regionPeak, sensorModel, tactileRegions, title } from './data';
 import type { ReactNode } from 'react';
 import type { Device, Joint, Region, Runtime } from './types';
 import './style.css';
@@ -274,7 +274,14 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
         (r.yuanChuPoints && ['xs','ys','zs','t'].includes(s.field.toLowerCase())) ||
         (r.source === 'tactile_sensors' && r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
     {tab === 'diagnostics' && <Diagnostics device={device} />}
-    {tab === 'info' && <div id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl><dt>设备端点</dt><dd>{device.id}</dd><dt>连接代次</dt><dd>{device.generation ?? '尚无有效样本'}</dd><dt>能力版本</dt><dd>{device.capabilities?.revision || '—'}</dd><dt>序列号</dt><dd>{device.capabilities?.identity.serial_number || '未提供'}</dd><dt>传感器型号</dt><dd>{device.capabilities?.identity.sensor_variant || '未提供'}</dd><dt>协议</dt><dd>{protocol(device)}</dd><dt>模型来源</dt><dd>{device.model.revision || '该型号暂缺官方模型'}</dd></dl><details><summary>查看驱动配置与完整能力</summary><pre>{JSON.stringify({ connection: device.connection, capabilities: device.capabilities }, null, 2)}</pre></details><p className="footnote">轮询频率可在本页查询配置中修改；刷新状态只更新当前设备视图，SDK 模式重新扫描需重启服务。暂停发送仅阻止本控制台的新目标，无法撤回已发送指令。</p></section></div>}
+    {tab === 'info' && <div id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl className="device-info-grid">
+      {[
+        ['设备端点', device.id], ['当前协议', protocol(device)],
+        ['设备序列号', device.capabilities?.identity.serial_number || '未提供'], ['传感器型号', sensorModel(device)],
+        ['APP 程序版本', device.capabilities?.identity.firmware || '未提供'], ['机械结构版本', device.capabilities?.identity.mechanical_revision || '未提供'],
+        ['连接代次', device.generation ?? '尚无有效样本'], ['模型来源', device.model.revision || '该型号暂缺官方模型'],
+      ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
+      </dl><details><summary>查看驱动配置与完整能力</summary><pre>{JSON.stringify({ connection: device.connection, capabilities: device.capabilities }, null, 2)}</pre></details><p className="footnote">轮询频率可在本页查询配置中修改；刷新状态只更新当前设备视图，SDK 模式重新扫描需重启服务。暂停发送仅阻止本控制台的新目标，无法撤回已发送指令。</p></section></div>}
   </>;
 }
 
