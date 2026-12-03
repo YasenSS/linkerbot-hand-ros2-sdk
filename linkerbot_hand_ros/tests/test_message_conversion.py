@@ -241,13 +241,14 @@ def test_capabilities_keep_percent_direction_units_and_stall_metadata():
     assert o30.stall_protection.supported
     assert not o30.stall_protection.safety_range_verified
     stall = o30.stall_protection
+    assert not stall.threshold.read_supported
+    assert not stall.threshold.write_supported
     expected_semantics = (
         "stall_detection_times",
-        "stall_thresholds",
         "stall_hold_currents",
     )
     for field, semantic in zip(
-        (stall.detection_time, stall.threshold, stall.hold_current),
+        (stall.detection_time, stall.hold_current),
         expected_semantics,
         strict=True,
     ):
@@ -592,10 +593,11 @@ def test_identity_messages_preserve_canonical_model_and_original_product_code(
         assert result.product_code == product_code
 
 
-def test_stall_state_keeps_three_independent_samples_and_metadata():
-    capabilities = _capabilities("O30")
+@pytest.mark.parametrize("model", ["O30", "L6"])
+def test_stall_state_keeps_supported_samples_and_metadata(model):
+    capabilities = _capabilities(model)
     initial = HandDevice(
-        model="O30",
+        model=model,
         side="left",
         transport=object(),
     ).get_snapshot()
@@ -624,10 +626,10 @@ def test_stall_state_keeps_three_independent_samples_and_metadata():
 
     assert message is not None
     assert message.detection_times.meta.sequence == 1
-    assert message.thresholds.meta.sequence == 2
+    assert message.thresholds.meta.sequence == (0 if model == "O30" else 2)
     assert message.hold_currents.meta.sequence == 3
     assert set(message.detection_times.raw) == {1.0}
-    assert set(message.thresholds.raw) == {2.0}
+    assert set(message.thresholds.raw) == (set() if model == "O30" else {2.0})
     assert set(message.hold_currents.raw) == {3.0}
 
 

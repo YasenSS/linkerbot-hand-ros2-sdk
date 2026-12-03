@@ -33,30 +33,51 @@ class FailingConstructionNode:
         self.destroyed: list[object] = []
 
     def create_publisher(self, *_args, **_kwargs):
-        if len(self.created) == 2:
-            raise RuntimeError("publisher construction failed")
         publisher = object()
         self.created.append(publisher)
         return publisher
 
+    def create_subscription(self, *_args, **_kwargs):
+        if len(self.created) == 2:
+            raise RuntimeError("subscription construction failed")
+        subscription = object()
+        self.created.append(subscription)
+        return subscription
+
     def destroy_publisher(self, publisher) -> None:
         self.destroyed.append(publisher)
 
-    def destroy_subscription(self, _subscription) -> None:
-        raise AssertionError("no subscription should exist after publisher failure")
+    def destroy_subscription(self, subscription) -> None:
+        self.destroyed.append(subscription)
 
 
 @pytest.fixture
 def client_rig(monkeypatch):
     rclpy.init()
     node = Node("typed_hand_client_test")
+    create_publisher = node.create_publisher
+    destroy_publisher = node.destroy_publisher
+    raw = {}
+
+    def record_publisher(kind, topic, *args, **kwargs):
+        if topic.startswith("/linkerbot_hand/command/"):
+            publisher = RecordingPublisher()
+            raw[topic.rsplit("/", 1)[-1]] = publisher
+            return publisher
+        return create_publisher(kind, topic, *args, **kwargs)
+
+    monkeypatch.setattr(node, "create_publisher", record_publisher)
+    monkeypatch.setattr(
+        node,
+        "destroy_publisher",
+        lambda publisher: (
+            True
+            if isinstance(publisher, RecordingPublisher)
+            else destroy_publisher(publisher)
+        ),
+    )
     client = HandCommandClient(node, client_id=101)
-    angle = RecordingPublisher()
-    original_angle = client._angle_publisher
-    client._angle_publisher = angle
-    raw_originals = dict(client._raw_publishers)
-    raw = {name: RecordingPublisher() for name in client._raw_publishers}
-    client._raw_publishers.update(raw)
+    angle = client._angle_publisher
     # Publication tests isolate readiness; real lifecycle/graph evidence is
     # exercised by test_client_executor and test_driver_readiness.
     monkeypatch.setattr(
@@ -71,8 +92,6 @@ def client_rig(monkeypatch):
     try:
         yield client, angle, raw
     finally:
-        client._angle_publisher = original_angle
-        client._raw_publishers.update(raw_originals)
         client.destroy()
         node.destroy_node()
         rclpy.try_shutdown()
@@ -232,16 +251,10 @@ def test_current_and_torque_limit_publications_follow_distinct_capabilities(
     current = client.set_current_limits([40] * count)
     assert current.semantic == "current_limits"
     assert list(publishers["current_limits"].messages[-1].raw) == [40] * count
-    assert not publishers["torques_limits"].messages
-    if model == "O30":
-        torque = client.set_torques_limits([60] * count)
-        assert torque.semantic == "torques_limits"
-        assert list(publishers["torques_limits"].messages[-1].raw) == [60] * count
-        assert len(publishers["current_limits"].messages) == 1
-    else:
-        with pytest.raises(RuntimeError, match="does not declare torques_limits"):
-            client.set_torques_limits([60] * count)
-        assert not publishers["torques_limits"].messages
+    assert "torques_limits" not in client._raw_publishers
+    with pytest.raises(RuntimeError, match="does not declare torques_limits"):
+        client.set_torques_limits([60] * count)
+    assert "torques_limits" not in client._raw_publishers
     assert not hasattr(client, "set_effort_limits")
 
 

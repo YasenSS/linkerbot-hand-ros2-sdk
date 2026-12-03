@@ -33,7 +33,7 @@ before activation; failures trigger reverse-order cleanup. ROS namespaces do not
 | `~/command/speeds` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw configured speed |
 | `~/command/accelerations` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw configured acceleration |
 | `~/command/current_limits` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw current limit |
-| `~/command/torques_limits` | `linkerbot_hand_msgs/msg/HandRawCommand` | O30 0x06 raw torque limits, separate from 0x04 current limits |
+| `~/command/torques_limits` | `linkerbot_hand_msgs/msg/HandRawCommand` | Raw torque limits on supported models |
 | `~/command/torques` | `linkerbot_hand_msgs/msg/HandRawCommand` | Capability-declared raw torque output/mode; currently L6, not calibrated N·m |
 | `~/command/motion_times` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw motion-time setting |
 | `~/command/limit_compensations` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw per-joint limit compensation; currently L6 |
@@ -137,11 +137,11 @@ Build messages and all consumers from consistent `main` interface definitions.
 | Service | Type | Result semantics |
 | --- | --- | --- |
 | `~/get_device_info` | `GetDeviceInfo` | Admin worker performs one fresh identity transaction |
-| `~/get_stall_protection` | `GetStallProtection` | Freshly reads all three supported stall settings |
+| `~/get_stall_protection` | `GetStallProtection` | Freshly reads supported stall settings; O30 omits the unsupported threshold |
 | `~/get_configured_speeds` | `GetRawValues` | Configured speeds; device query, write response or command cache according to capability |
 | `~/get_configured_accelerations` | `GetRawValues` | Configured accelerations |
 | `~/get_current_limits` | `GetRawValues` | Current limits; device query, write-response cache or command cache according to capability; absent on L20 |
-| `~/get_torques_limits` | `GetRawValues` | O30 0x06 torque limit configuration, not measured torque |
+| `~/get_torques_limits` | `GetRawValues` | Configured torque limits on supported models |
 | `~/get_motion_times` | `GetRawValues` | Motion-time configuration |
 | `~/set_stall_detection_times` | `SetRawValues` | Asynchronous raw configuration acceptance |
 | `~/set_stall_thresholds` | `SetRawValues` | Asynchronous raw configuration acceptance |
@@ -188,7 +188,7 @@ enable polling or send configuration writes.
 
 | `read_mode` | Behavior | Examples |
 | --- | --- | --- |
-| `query` | Request a fresh post-call device sample | O6 configured speeds/accelerations, O30 motion times |
+| `query` | Request a fresh post-call device sample | O6 configured speeds/accelerations, O30 current limits |
 | `command_response` | Read the last valid device write reply without I/O | L6 configured speeds, O6 current limits, L20Lite settings |
 | `command_cache` | Read the last valid locally dispatched command without device confirmation | L30 configured speeds/current limits |
 
@@ -206,8 +206,8 @@ Current and torque interfaces remain independent:
   confirming the failed target. Recovery invalidates it until another complete write reply.
 - L20 has no limit readback. L20Lite speed/current-limit commands require both valid write replies
   for ACK; their configuration caches are independent of measured speed/current.
-- O30 current limits (`0x04`) and torque limits (`0x06`) have separate commands, getters and state.
-  `torques_hz` reads measured torque and does not imply support for `command/torques`.
+- O30 supports current limits (`0x04`).
+  Torque, torque limits, acceleration, joint voltage, motion time and stall threshold endpoints are absent for O30. Positive `torques_hz` and `voltage_hz` requests are rejected.
 - L6 `command/torques` selects output/mode as described above.
 
 See [model features](models.md) for each model's supported settings and operations.

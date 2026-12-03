@@ -290,7 +290,9 @@ def _stall_to_message(
             channels=value.channels,
             read_supported=value.read_supported,
             write_supported=value.write_supported,
-        ),
+        )
+        if value.threshold is not None
+        else ros_messages.StallFieldCapability(),
         hold_current=_stall_field_to_message(
             value.hold_current,
             semantic=TelemetrySemantic.STALL_HOLD_CURRENTS,

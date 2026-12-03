@@ -45,6 +45,8 @@ async def send_target(self, target):
 
 超时按经过的实际时间计算，不受暂停的 ROS 仿真时间影响。取消 Future 只取消等待，
 超时或取消都不会撤回已发布命令。先销毁客户端再销毁 Node，未完成等待会以 `RuntimeError` 失败。
+
+`command_semantics=("angles",)` 只选择角度命令。默认选择下，原始命令发布者在收到身份已验证的能力消息后按支持项创建；能力更新后，客户端会移除不再支持的命令发布者。
 协议终态不代表机械到位；示例中的 `status` 还需检查失败/覆盖等 stage。
 
 [返回总览](getting_started.md) · [English](../client_waits.md)

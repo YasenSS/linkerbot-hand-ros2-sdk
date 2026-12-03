@@ -80,7 +80,7 @@ class HandCommandClient:
     another free executor thread; a single-threaded callback must never block
     waiting for messages that its own executor needs to receive.
 
-    command_semantics limits eagerly created publishers (default: all commands).
+    command_semantics limits publishers to requested, capability-supported commands.
     Observers run after client cache updates, outside its lock, on the ROS callback
     thread; they must not mutate or retain mutable message references. The async
     wait timer is allocated only when an async wait is first requested.
@@ -119,6 +119,7 @@ class HandCommandClient:
         self._driver_name = root
         self._status_capacity = status_capacity
         self._client_id = _resolve_client_id(client_id)
+        self._command_semantics = frozenset(semantics)
         self._condition = threading.Condition(threading.RLock())
         self._capabilities: HandCapabilities | None = None
         self._statuses: OrderedDict[int, HandCommandStatus] = OrderedDict()
@@ -136,15 +137,6 @@ class HandCommandClient:
                 self._angle_publisher = node.create_publisher(
                     HandJointCommand,
                     self._topic("command/angles"),
-                    COMMAND_QOS,
-                    event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                )
-            for semantic in semantics:
-                if semantic == "angles":
-                    continue
-                self._raw_publishers[semantic] = node.create_publisher(
-                    HandRawCommand,
-                    self._topic(f"command/{semantic}"),
                     COMMAND_QOS,
                     event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
                 )
@@ -508,17 +500,18 @@ class HandCommandClient:
         semantic: str,
         values: Sequence[float],
     ) -> CommandPublication:
-        normalized = self._validate_raw(semantic, values)
-        sequence = self._next_sequence()
-        publisher_stamp = self._publisher_stamp()
-        self._raw_publishers[semantic].publish(
-            HandRawCommand(
-                client_id=self._client_id,
-                user_sequence=sequence,
-                publisher_stamp=publisher_stamp,
-                raw=normalized,
+        with self._condition:
+            normalized = self._validate_raw(semantic, values)
+            sequence = self._next_sequence()
+            publisher_stamp = self._publisher_stamp()
+            self._raw_publishers[semantic].publish(
+                HandRawCommand(
+                    client_id=self._client_id,
+                    user_sequence=sequence,
+                    publisher_stamp=publisher_stamp,
+                    raw=normalized,
+                )
             )
-        )
         return CommandPublication(
             self._client_id,
             sequence,
@@ -566,11 +559,43 @@ class HandCommandClient:
 
     def _update_capabilities(self, message: HandCapabilities) -> None:
         with self._condition:
+            if self._destroyed:
+                return
+            self._sync_raw_publishers(message)
             self._capabilities = message
             self._condition.notify_all()
         self._poll_waits()
         if self._on_capabilities is not None:
             self._on_capabilities(message)
+
+    def _sync_raw_publishers(self, message: HandCapabilities) -> None:
+        """Reconcile publishers under the client lock before caching metadata."""
+
+        supported = {
+            command.semantic
+            for command in message.commands
+            if message.identity.verified
+            and command.semantic in self._command_semantics
+            and command.semantic in _RAW_COMMANDS
+        }
+        created: dict[str, Publisher] = {}
+        try:
+            for semantic in _RAW_COMMANDS:
+                if semantic in supported and semantic not in self._raw_publishers:
+                    created[semantic] = self._node.create_publisher(
+                        HandRawCommand,
+                        self._topic(f"command/{semantic}"),
+                        COMMAND_QOS,
+                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
+                    )
+        except Exception:
+            for publisher in created.values():
+                self._node.destroy_publisher(publisher)
+            raise
+        for semantic in tuple(self._raw_publishers):
+            if semantic not in supported:
+                self._node.destroy_publisher(self._raw_publishers.pop(semantic))
+        self._raw_publishers.update(created)
 
     def _update_status(self, message: HandCommandStatus) -> None:
         with self._condition:

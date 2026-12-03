@@ -64,7 +64,7 @@ Changes after configure require deactivate/cleanup first.
 | `force_hz` | 0 | All supported descriptor-based tactile fields; legacy fn + fns |
 | `force_fn_hz`, `force_fns_hz`, `force_ft_hz`, `force_fts_hz`, `force_fd_hz`, `force_fds_hz`, `force_px_hz` | 0 | Named tactile field requests |
 | `temperature_hz`, `current_hz`, `faults_hz`, `voltage_hz` | 0 | Corresponding queried telemetry |
-| `torques_hz` | 0 | Capability-declared torque channel; L6 is output/mode, O30 measured torque |
+| `torques_hz` | 0 | Capability-declared torque channel; L6 is output/mode |
 | `publish_rate_hz` | 100 | Idle cache age/stale checks; zero pauses state publication |
 | `diagnostic_rate_hz` | 1 | Diagnostics publication |
 

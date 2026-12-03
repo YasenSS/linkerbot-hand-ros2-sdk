@@ -1,0 +1,256 @@
+"""Unsupported model objects must not appear as usable ROS endpoints."""
+
+import time
+from dataclasses import replace
+
+import pytest
+import rclpy
+from fakes_v1 import RuntimeFactory
+from linkerbot_hand import HandDevice, get_declared_capabilities
+from linkerbot_hand_ros.client import HandCommandClient
+from linkerbot_hand_ros.conversion import capabilities_to_message
+from linkerbot_hand_ros.node import LinkerbotHandNode
+from rclpy.executors import SingleThreadedExecutor
+from rclpy.lifecycle import TransitionCallbackReturn
+from rclpy.node import Node
+from rclpy.parameter import Parameter
+
+from linkerbot_hand_msgs.srv import GetStallProtection
+
+
+@pytest.mark.parametrize("model", ["O30", "L6", "O6"])
+def test_hop_driver_and_default_client_expose_only_supported_objects(model):
+    rclpy.init()
+    factory = RuntimeFactory()
+
+    def build(configuration):
+        return HandDevice(
+            model=configuration.model,
+            side=configuration.side,
+            protocol=configuration.declared_capabilities.protocol,
+            config=configuration.device_config,
+            transport=object(),
+            runtime_factory=factory,
+        )
+
+    namespace = f"/hop_graph_{model.lower()}"
+    root = f"{namespace}/linkerbot_hand"
+    driver = LinkerbotHandNode(device_factory=build, namespace=namespace)
+    observer = Node("capability_graph_observer")
+    client = HandCommandClient(observer, root)
+    executor = SingleThreadedExecutor()
+    executor.add_node(driver)
+    executor.add_node(observer)
+    try:
+        assert not client._raw_publishers
+        result = driver.set_parameters_atomically(
+            [
+                Parameter("model", value=model),
+                Parameter("side", value="right"),
+                Parameter("protocol", value="hop"),
+            ]
+        )
+        assert result.successful, result.reason
+        assert driver.trigger_configure() == TransitionCallbackReturn.SUCCESS
+        assert driver.trigger_activate() == TransitionCallbackReturn.SUCCESS
+        deadline = time.monotonic() + 4.0
+        while not client.is_ready("speeds") and time.monotonic() < deadline:
+            executor.spin_once(timeout_sec=0.02)
+        assert client.is_ready("speeds")
+        # DDS graph caches converge independently for each participant.
+        # Readiness uses the observer's cache; also wait for the driver's cache
+        # before asserting which endpoints it owns.
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            subscriptions = {
+                name
+                for name, _ in driver.get_subscriber_names_and_types_by_node(
+                    driver.get_name(), driver.get_namespace()
+                )
+            }
+            if f"{root}/command/speeds" in subscriptions:
+                break
+            executor.spin_once(timeout_sec=0.02)
+        assert f"{root}/command/speeds" in subscriptions
+        commands = {
+            name.removeprefix(f"{root}/command/")
+            for name, _ in observer.get_publisher_names_and_types_by_node(
+                observer.get_name(), observer.get_namespace()
+            )
+            if name.startswith(f"{root}/command/")
+        }
+        services = {
+            name
+            for name, _ in driver.get_service_names_and_types_by_node(
+                driver.get_name(), driver.get_namespace()
+            )
+        }
+        states = {
+            name
+            for name, _ in driver.get_publisher_names_and_types_by_node(
+                driver.get_name(), driver.get_namespace()
+            )
+        }
+        unsupported_commands = {"accelerations", "torques_limits", "motion_times"}
+        unsupported_states = {
+            "configured_accelerations",
+            "voltages",
+            "torques",
+            "torques_limits",
+            "motion_times",
+        }
+        unsupported_getters = {
+            "get_configured_accelerations",
+            "get_torques_limits",
+            "get_motion_times",
+            "set_stall_thresholds",
+        }
+        if model == "O30":
+            assert commands.isdisjoint(unsupported_commands | {"torques"})
+            assert subscriptions.isdisjoint(
+                {
+                    f"{root}/command/{name}"
+                    for name in unsupported_commands | {"torques"}
+                }
+            )
+            assert states.isdisjoint(
+                {f"{root}/state/{name}" for name in unsupported_states}
+            )
+            assert services.isdisjoint(
+                {f"{root}/{name}" for name in unsupported_getters}
+            )
+            assert f"{root}/set_stall_detection_times" in services
+            assert f"{root}/set_stall_hold_currents" in services
+            for name in ("torques_hz", "voltage_hz"):
+                assert not driver.set_parameters_atomically(
+                    [Parameter(name, value=1.0)]
+                ).successful
+            response = driver._interfaces.management._get_stall_protection(
+                GetStallProtection.Request(timeout_s=0.5),
+                GetStallProtection.Response(),
+            )
+            assert response.success, response.message
+            assert list(response.state.thresholds.raw) == []
+            assert not response.state.thresholds.meta.valid
+            assert len(response.state.detection_times.raw) == 20
+            assert len(response.state.hold_currents.raw) == 20
+            assert factory.runtime.read_count == 2
+        else:
+            assert commands.issuperset(unsupported_commands)
+            assert subscriptions.issuperset(
+                {f"{root}/command/{name}" for name in unsupported_commands}
+            )
+            assert states.issuperset(
+                {f"{root}/state/{name}" for name in unsupported_states}
+            )
+            assert services.issuperset(
+                {f"{root}/{name}" for name in unsupported_getters}
+            )
+    finally:
+        executor.shutdown()
+        client.destroy()
+        driver.destroy_node()
+        observer.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_client_rolls_back_publishers_when_capability_update_fails(monkeypatch):
+    rclpy.init()
+    node = Node("capability_update_failure_client")
+    client = HandCommandClient(node)
+
+    def verified(model):
+        profile = get_declared_capabilities(model, side="right", protocol="hop")
+        return capabilities_to_message(
+            replace(profile, identity=replace(profile.identity, verified=True))
+        )
+
+    try:
+        o30 = verified("O30")
+        client._update_capabilities(o30)
+        publishers = dict(client._raw_publishers)
+        names = node.get_publisher_names_and_types_by_node(
+            node.get_name(), node.get_namespace()
+        )
+        create_publisher = node.create_publisher
+
+        def fail_after_partial_creation(kind, topic, *args, **kwargs):
+            if topic.endswith("/motion_times"):
+                raise RuntimeError("publisher construction failed")
+            return create_publisher(kind, topic, *args, **kwargs)
+
+        monkeypatch.setattr(node, "create_publisher", fail_after_partial_creation)
+        with pytest.raises(RuntimeError, match="publisher construction failed"):
+            client._update_capabilities(verified("L6"))
+        assert client._capabilities is o30
+        assert client._raw_publishers == publishers
+        assert (
+            node.get_publisher_names_and_types_by_node(
+                node.get_name(), node.get_namespace()
+            )
+            == names
+        )
+        monkeypatch.setattr(node, "create_publisher", create_publisher)
+        client._update_capabilities(verified("L6"))
+        assert "motion_times" in client._raw_publishers
+    finally:
+        client.destroy()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_client_creates_only_requested_supported_publishers():
+    rclpy.init()
+    node = Node("selected_capabilities_client")
+    client = HandCommandClient(node, command_semantics=("speeds",))
+    try:
+        profile = get_declared_capabilities("L6", side="right", protocol="hop")
+        client._update_capabilities(
+            capabilities_to_message(
+                replace(profile, identity=replace(profile.identity, verified=True))
+            )
+        )
+        names = {
+            name
+            for name, _ in node.get_publisher_names_and_types_by_node(
+                node.get_name(), node.get_namespace()
+            )
+            if "/command/" in name
+        }
+        assert names == {"/linkerbot_hand/command/speeds"}
+    finally:
+        client.destroy()
+        node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_client_removes_obsolete_publishers_after_capability_changes():
+    rclpy.init()
+    node = Node("capability_changes_client")
+    client = HandCommandClient(node)
+    try:
+        l6 = get_declared_capabilities("L6", side="right", protocol="hop")
+        o30 = get_declared_capabilities("O30", side="right")
+        for profile in (l6, o30, l6):
+            client._update_capabilities(
+                capabilities_to_message(
+                    replace(profile, identity=replace(profile.identity, verified=True))
+                )
+            )
+            names = {
+                name
+                for name, _ in node.get_publisher_names_and_types_by_node(
+                    node.get_name(), node.get_namespace()
+                )
+            }
+            topic = "/linkerbot_hand/command/torques_limits"
+            assert (topic in names) == (profile is l6)
+        client._update_capabilities(capabilities_to_message(l6))
+        assert not client._raw_publishers
+        client.destroy()
+        client._update_capabilities(capabilities_to_message(l6))
+        assert not client._raw_publishers
+    finally:
+        client.destroy()
+        node.destroy_node()
+        rclpy.try_shutdown()

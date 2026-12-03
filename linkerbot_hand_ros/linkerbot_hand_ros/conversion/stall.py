@@ -1,4 +1,4 @@
-"""Build one complete ROS stall-protection view from three SDK caches."""
+"""Build a ROS stall-protection view from the supported SDK caches."""
 
 from __future__ import annotations
 
@@ -20,24 +20,22 @@ def stall_protection_to_message(
     *,
     ros_now_ns: int,
 ) -> ros_messages.HandStallProtectionState | None:
-    """Return a complete three-field stall state once all caches are available."""
+    """Return stall state once all supported fields have cached samples."""
 
     if not isinstance(snapshot, HandSnapshot):
         raise ValidationError("snapshot must be HandSnapshot")
     if not isinstance(capabilities, DeviceCapabilities):
         raise ValidationError("capabilities must be DeviceCapabilities")
     stall = capabilities.stall_protection
-    samples = (
-        snapshot.stall_detection_times,
-        snapshot.stall_thresholds,
-        snapshot.stall_hold_currents,
-    )
-    if stall is None or any(sample is None for sample in samples):
+    if stall is None:
         return None
-    detection, thresholds, hold_currents = samples
-    assert detection is not None
-    assert thresholds is not None
-    assert hold_currents is not None
+    detection = snapshot.stall_detection_times
+    thresholds = snapshot.stall_thresholds
+    hold_currents = snapshot.stall_hold_currents
+    if detection is None or hold_currents is None:
+        return None
+    if stall.threshold is not None and thresholds is None:
+        return None
     return ros_messages.HandStallProtectionState(
         channel_names=list(stall.channels),
         detection_times=_stall_field_message(
@@ -51,7 +49,9 @@ def stall_protection_to_message(
             TelemetrySemantic.STALL_THRESHOLDS,
             capabilities,
             ros_now_ns=ros_now_ns,
-        ),
+        )
+        if stall.threshold is not None and thresholds is not None
+        else ros_messages.HandTelemetry(),
         hold_currents=_stall_field_message(
             hold_currents,
             TelemetrySemantic.STALL_HOLD_CURRENTS,

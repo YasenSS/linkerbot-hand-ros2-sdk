@@ -381,11 +381,13 @@ class ManagementInterface:
     def _read_stall_protection(self, timeout_s: float) -> HandSnapshot:
         deadline = time.monotonic() + timeout_s
         device = self._device()
-        for getter in (
-            device.get_stall_detection_times,
-            device.get_stall_thresholds,
-            device.get_stall_hold_currents,
+        for semantic, getter in (
+            (TelemetrySemantic.STALL_DETECTION_TIMES, device.get_stall_detection_times),
+            (TelemetrySemantic.STALL_THRESHOLDS, device.get_stall_thresholds),
+            (TelemetrySemantic.STALL_HOLD_CURRENTS, device.get_stall_hold_currents),
         ):
+            if self._capabilities.telemetry_channel(semantic) is None:
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(

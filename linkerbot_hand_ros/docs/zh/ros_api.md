@@ -79,7 +79,7 @@ float64[] values
 | `~/command/speeds` | configured speed，不等于实测速度 |
 | `~/command/accelerations` | configured acceleration |
 | `~/command/current_limits` | 电流上限，不等于真实扭矩 |
-| `~/command/torques_limits` | O30 `0x06` 转矩限制原值，与 `0x04` 电流限制分开 |
+| `~/command/torques_limits` | 支持该能力机型的转矩限制原值 |
 | `~/command/torques` | capability 声明的力矩输出/模式原值，当前为 L6，不是已校准 N·m |
 | `~/command/motion_times` | 协议 motion-time 配置 |
 | `~/command/limit_compensations` | 逐关节限位补偿原值，当前仅 L6 声明 |
@@ -209,11 +209,11 @@ L20Lite C5/C6/C7 分别对应阈值、判定时间和维持电流：三个 sette
 | Service | 类型 | 说明 |
 | --- | --- | --- |
 | `~/get_device_info` | `GetDeviceInfo` | 主动刷新身份和全部支持版本字段 |
-| `~/get_stall_protection` | `GetStallProtection` | 在一个总 timeout 内读取三项堵转配置 |
+| `~/get_stall_protection` | `GetStallProtection` | 在一个总 timeout 内读取支持的堵转配置；O30 不查询阈值 |
 | `~/get_configured_speeds` | `GetRawValues` | 配置速度；按能力查询设备或读取写入回包/本地命令缓存 |
 | `~/get_configured_accelerations` | `GetRawValues` | 配置加速度 |
 | `~/get_current_limits` | `GetRawValues` | 电流上限；按能力查询设备或读取写回包/本地命令缓存，L20 不提供 |
-| `~/get_torques_limits` | `GetRawValues` | O30 `0x06` 转矩限制配置，不是实时转矩 |
+| `~/get_torques_limits` | `GetRawValues` | 支持该能力机型的转矩限制配置 |
 | `~/get_motion_times` | `GetRawValues` | 运动时间配置 |
 | `~/set_stall_detection_times` | `SetRawValues` | 非阻塞提交 raw 配置 |
 | `~/set_stall_thresholds` | `SetRawValues` | 非阻塞提交 raw 配置 |
@@ -257,7 +257,7 @@ current=`C7`。ROS 只收发 raw；当前资料给出的解释分别为 `1000/25
 
 | `read_mode` | 行为 | 示例 |
 | --- | --- | --- |
-| `query` | 请求调用之后的新设备样本 | O6 配置速度/加速度、O30 运动时间 |
+| `query` | 请求调用之后的新设备样本 | O6 配置速度/加速度、O30 电流限制 |
 | `command_response` | 返回有效设备写回包，不产生 I/O | L6 配置速度、O6 电流限制、L20Lite 配置 |
 | `command_cache` | 返回本地已发送命令缓存，不证明设备确认 | L30 配置速度/电流限制 |
 
@@ -273,8 +273,8 @@ current=`C7`。ROS 只收发 raw；当前资料给出的解释分别为 `1000/25
   同代次内后续写入失败时，已有有效回包仍可读取，但不证明失败目标生效；恢复后须有新完整回包。
 - L20 没有限制回读。L20Lite 速度/电流限制命令收齐两组有效回复才 ACK，
   配置缓存与实时速度/电流独立。
-- O30 `0x04` 电流限制和 `0x06` 转矩限制分别有命令、getter 和状态；
-  `torques_hz` 读取实测转矩，不代表支持 `command/torques`。
+- O30 支持电流限制（`0x04`）。
+  O30 不注册转矩、转矩限幅、加速度、关节电压、运动时间及堵转阈值的端点；将 `torques_hz` 或 `voltage_hz` 设为正数会被拒绝。
 - L6 `command/torques` 是上文定义的输出/模式命令。
 
 各型号设置与操作见[型号指南](models.md)。L20Lite 堵转有三项 setter 和已确认回包状态，
