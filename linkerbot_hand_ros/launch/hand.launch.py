@@ -62,6 +62,9 @@ def generate_launch_description() -> LaunchDescription:
         )
     )
     discovery_arguments = [
+        DeclareLaunchArgument(
+            "log_level", default_value="info", description="ROS node log level"
+        ),
         DeclareLaunchArgument("discover", default_value="false"),
         DeclareLaunchArgument(
             "channels",

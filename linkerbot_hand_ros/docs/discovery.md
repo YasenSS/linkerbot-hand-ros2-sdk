@@ -34,12 +34,21 @@ single-hand runtime arguments (e.g. `angles_hz:=50`) and `namespace` still apply
 Single-hand discovery follows ROS namespace rules: relative paths are under the
 enclosing `PushRosNamespace`, while absolute paths stay fixed.
 
+With no explicit `backends`, `channels:=can0` enumerates only SocketCAN and does
+not load the MiniCANFD library. An unrestricted scan continues using verified
+hands on other backends; an unused optional MiniCANFD library failure is only
+logged at DEBUG after a verified hand is found. If no verified candidate is found
+(including partial identities), a short message says that MiniCANFD was skipped.
+Explicit MiniCANFD selection, configuration or a saved MiniCANFD binding keeps
+a short library error and a suggested check in normal logs; full diagnostics
+are retained at DEBUG. Use `log_level:=debug` with either launch entry point.
+
 Multi-hand discovery needs at least one verified candidate. It shows interface,
 model, physical side, backend, then assigned namespace. Illustrative output:
 
 ```text
-can0: L6, left, socketcan [verified]
-can1: O6, right, socketcan [verified]
+can0: L6, left, socketcan, can [verified]
+can1: O6, right, socketcan, can_fd [verified]
 binding namespace=/l6l -> can0 (L6)
 binding namespace=/o6r -> can1 (O6)
 configuration saved: /working/directory/hands.yaml

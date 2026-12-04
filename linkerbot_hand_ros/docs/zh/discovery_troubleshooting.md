@@ -2,12 +2,35 @@
 
 先确认平台：Linux 为 SocketCAN（经典 CAN/CAN FD）、MiniCANFD；Windows 为 PCAN（经典 CAN/CAN FD）、MiniCANFD、SLCAN（CAN FD）。`backends` 不会启用其他平台的来源。出现 `backend ... is unavailable on this platform` 时先选择本平台模板；Linux 下若适配器已经暴露为 SocketCAN 网络接口，应使用 SocketCAN，串口 SLCAN 模式不属于此入口范围。
 
-先保留同一次启动的扫描摘要、失败行及最后的生命周期错误。关注 `operation`（SDK 操作）、`backend`、`channel`/`native_channel`、`protocol`、角色 namespace 和配置路径；`stage` 是容器阶段，`cause` 是原始异常。SDK 不提供的字段不会推测，`backend=selection` 表示接口筛选阶段，不是物理适配器。配置模板见[配置示例](discovery_examples.md)。
+默认日志只显示扫描范围、每只手的型号/侧别/接口/协议和简短错误。未发现设备时，
+`no usable CAN channels` 表示没有枚举到可用通道，先检查适配器、驱动/库和接口 UP 状态；
+`no hand identified on can0` 表示已枚举到该通道，但没有确认手的身份，检查供电、接线、
+CAN/CAN FD 模式和速率，并处理前面的后端错误。两者均不证明设备不存在。
+接口存在但没有 `UP` 标志时，`interface_down` 会明确指出接口名及先启用接口的提示；
+该接口不会被探测，也不会重复显示“接口未枚举”。若没有其他可用通道，最后的启动错误
+同样列出 DOWN 接口。单手模式沿用 `no_hand_found` 错误码，具体原因以正文为准。
+自动发现时，若 `can0` 已 UP 且识别到手、`can1` 为 DOWN，正常日志仍提示
+`can1` 未激活，并继续启动 `can0` 上的手；DOWN 提示本身不会导致启动失败。
+长配置路径会缩写中间部分，保留末尾的具体错误；异常包装隐藏原因时附上最底层原因的
+简短首行，不输出完整异常链。部署需要 MiniCANFD 时，其库加载失败始终保留在正常日志。
+
+需要完整诊断时，在原启动命令后加 `log_level:=debug`，例如：
+
+```bash
+ros2 launch linkerbot_hand_ros hand.launch.py discover:=true log_level:=debug
+ros2 launch linkerbot_hand_ros multi_hand.launch.py discover:=true output:=./hands-debug.yaml log_level:=debug
+```
+
+直接使用 `ros2 run` 时，使用 ROS 参数 `--ros-args --log-level debug`。
+
+DEBUG 保留库搜索路径、`operation`（SDK 操作）、`backend`、`channel`/`native_channel`、
+协议端点、`stage`（容器阶段）和原始 `cause` 异常链。SDK 不提供的字段不会推测，
+`backend=selection` 表示接口筛选阶段，不是物理适配器。配置模板见[配置示例](discovery_examples.md)。
 
 以下是日志格式示例，不代表现场扫描结果：
 
 ```text
-discovery unavailable: requested discovery channel was not enumerated (operation=enumerate_selection_unavailable error_type=DiscoveryError backend=selection native_channel='can0')
+discovery unavailable: selection can0: requested discovery channel was not enumerated
 activate failed: [identity_mismatch] ... (node=/left_hand/linkerbot_hand backend=socketcan channel='can0' protocol=can scheme=classic_can_id request_id=0x28 response_id=0x28 extended_id=False)
 ```
 
@@ -66,7 +89,7 @@ Windows 用 DLL devNum 作为 device_index，channel_index 为 0，不填写 Lin
 
 ## 探测关闭或运行期 cleanup 失败
 
-日志给出原失败的接口/协议和每次清理原因。探测资源未释放会阻止保存/启动；运行期 close 失败仍需确认连接状态。处理库、占用或设备错误后按 SDK/适配器要求释放资源，再启动新会话。不能因报错后进程退出就声称厂商资源已释放。
+正常日志给出清理失败的简短原因，DEBUG 保留原失败接口/协议和完整清理异常。探测资源未释放会阻止保存/启动；运行期 close 失败仍需确认连接状态。处理库、占用或设备错误后按 SDK/适配器要求释放资源，再启动新会话。不能因报错后进程退出就声称厂商资源已释放。
 
 ## `identity_mismatch` 或保存角色匹配失败
 

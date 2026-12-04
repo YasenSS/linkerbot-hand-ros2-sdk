@@ -201,6 +201,10 @@ def build_hand_launch(context, *, arguments):
             executable="hand_node",
             name="linkerbot_hand",
             namespace=LaunchConfiguration("namespace"),
+            ros_arguments=[
+                "--log-level",
+                LaunchConfiguration("log_level", default="info"),
+            ],
             output="screen",
             parameters=[parameters],
         )
@@ -231,6 +235,10 @@ def build_hand_launch(context, *, arguments):
         Node(
             package="linkerbot_hand_ros",
             executable="hand_container",
+            ros_arguments=[
+                "--log-level",
+                LaunchConfiguration("log_level", default="info"),
+            ],
             output="screen",
             on_exit=_discovery_exit,
             parameters=[
@@ -316,6 +324,10 @@ def build_multi_launch(context, *, default_config):
         Node(
             package="linkerbot_hand_ros",
             executable="hand_container",
+            ros_arguments=[
+                "--log-level",
+                LaunchConfiguration("log_level", default="info"),
+            ],
             output="screen",
             parameters=[
                 _typed_strings(value) if isinstance(value, dict) else value
