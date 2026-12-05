@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { Device } from './types';
 import { finite, format, jointLabel } from './data';
 import { channelColor, linePath, palette, toPercent, selectedJoints, actualRates } from './trends';
@@ -62,7 +62,39 @@ export function ModelManager({device,notify}:{device:Device;notify:(text:string)
 
 export function FrequencySettings({device,connected,send,notify}:{device:Device;connected:boolean;send:(d:Device,a:string,f?:Record<string,unknown>)=>Promise<{ok:boolean;error?:string}>;notify:(s:string)=>void}) {
   const [angles,setAngles]=useState(String(device.connection.angles_hz ?? 0)),[force,setForce]=useState(String(device.connection.force_hz ?? 0)),[busy,setBusy]=useState(false);
+  const [testing,setTesting]=useState(false);
+  const current=useRef({device,send,notify});current.current={device,send,notify};
+  const renewal=useRef<Promise<void>|null>(null);
+  useEffect(()=>{if(!connected)setTesting(false)},[connected,device.generation]);
+  useEffect(()=>{
+    if(!testing||!connected)return;
+    let active=true;
+    const timer=setInterval(()=>{
+      if(renewal.current)return;
+      const c=current.current;
+      renewal.current=(async()=>{
+        const r=await c.send(c.device,'angle_echo_test',{enabled:true});
+        if(!r.ok&&active){
+          setTesting(false);c.notify(r.error||'收发测试续租失败，已停止');
+          await c.send(current.current.device,'angle_echo_test',{enabled:false});
+        }
+      })().finally(()=>{renewal.current=null});
+    },1000);
+    return ()=>{active=false;clearInterval(timer)};
+  },[testing,connected]);
+  const echo=Boolean(device.connection.angle_echo_test);
+  const supported=device.capabilities?.commands.some(c=>c.semantic==='angles'&&c.returns_current_state);
+  const toggleEcho=async(enabled:boolean)=>{
+    setBusy(true);if(!enabled)setTesting(false);
+    try{
+      await renewal.current;
+      const r=await send(current.current.device,'angle_echo_test',{enabled});
+      if(r.ok)setTesting(enabled);
+      notify(r.ok?(enabled?'当前角度收发测试已开启':'收发测试已停止，恢复纯查询'):r.error||'设置失败');
+    }finally{setBusy(false)}
+  };
+  const echoError=device.diagnostics?.values?.['angle_echo_test.error'];
   const measured=actualRates(device);
-  const apply=async()=>{const a=Number(angles),f=Number(force);if(!Number.isFinite(a)||!Number.isFinite(f)||a<0||f<0||a>1000||f>1000||angles.trim()===''||force.trim()===''){notify('频率范围为 0–1000 Hz');return;}setBusy(true);try{const result=await send(device,'polling',{angles_enabled:a>0,force_enabled:f>0,angles_hz:a,force_hz:f});notify(result.ok?'查询频率已更新':result.error||'设置失败');}finally{setBusy(false)}};
-  return <section className="surface info-panel"><h2>设备查询配置</h2><div className="frequency-form"><label>角度请求 Hz<input aria-label="角度查询频率" type="number" min="0" max="1000" step="any" value={angles} onChange={e=>setAngles(e.target.value)}/></label><label>触觉请求 Hz<input aria-label="触觉查询频率" type="number" min="0" max="1000" step="any" value={force} onChange={e=>setForce(e.target.value)}/></label><button className="button" disabled={busy||!connected||!device.connection.polling_configurable||device.busy} onClick={()=>void apply()}>{busy?'应用中…':'应用查询频率'}</button></div><p className="actual-frequency" title={measured.note}>实际完成频率：角度 {connected?measured.angles:'—'} Hz / 触觉 {connected?measured.force:'—'} Hz</p><p className="muted">请求设置：角度 {format(device.connection.angles_hz)} Hz / 触觉 {format(device.connection.force_hz)} Hz</p><p className="muted">0 表示关闭，频率是请求值，实际完成频率见通信诊断。应用触觉频率会统一替换独立力字段查询配置；影响本设备所有浏览器，不保存 Flash。</p>{Boolean(device.connection.polling_uncertain)&&<p className="error">上次查询设置未确认，请重新设置或等待后端确认。</p>}</section>;
+  const apply=async()=>{const a=Number(angles),f=Number(force);if(!Number.isFinite(a)||!Number.isFinite(f)||a<0||f<0||angles.trim()===''||force.trim()===''){notify('查询频率须为有限非负数，0 表示关闭');return;}setBusy(true);try{const result=await send(device,'polling',{angles_enabled:a>0,force_enabled:f>0,angles_hz:a,force_hz:f});notify(result.ok?'查询频率已更新':result.error||'设置失败');}finally{setBusy(false)}};
+  return <section className="surface info-panel"><h2>设备查询配置</h2><div className="frequency-form"><label>角度请求 Hz<input aria-label="角度查询频率" type="number" min="0" step="any" value={angles} onChange={e=>setAngles(e.target.value)}/></label><label>触觉请求 Hz<input aria-label="触觉查询频率" type="number" min="0" step="any" value={force} onChange={e=>setForce(e.target.value)}/></label><button className="button" disabled={busy||echo||!connected||!device.connection.polling_configurable||device.busy} onClick={()=>void apply()}>{busy?'应用中…':'应用查询频率'}</button></div><label className="actual-frequency"><input type="checkbox" aria-label="自适应当前角度收发测试" checked={echo} disabled={busy||!connected||device.busy||!device.connection.angle_echo_configurable||(!echo&&(!supported||!device.ready||device.paused))} onChange={e=>void toggleEcho(e.target.checked)}/> 自适应当前角度收发测试</label><p className="muted">默认关闭。开启后持续发送最新实测角度并使用回传；最多一条命令在途，不积压目标。发送上限取角度请求与驱动命令上限 {format(Number(device.connection.command_rate_hz))} Hz 的较小值。仅设备声明角度命令返回实测状态时可开启。ADAPTIVE 策略会在需要时补充角度查询。此操作会发送真实位置命令；手动控制需先关闭测试。断连或离开本设备后，5 秒续租到期即停止继续发送；不保存 Flash。</p>{echo&&<p className="muted">测试命令确认：{format(Number(device.diagnostics?.values?.['angle_echo_test.achieved_hz']))} Hz；下方角度总频率包括命令回传和自适应补充查询。</p>}{Boolean(echoError)&&<p className="error">收发测试：{String(echoError)}</p>}<p className="actual-frequency" title={measured.note}>实际完成频率：角度 {connected?measured.angles:'—'} Hz / 触觉 {connected?measured.force:'—'} Hz</p><p className="muted">请求设置：角度 {format(device.connection.angles_hz)} Hz / 触觉 {format(device.connection.force_hz)} Hz</p><p className="muted">查询频率不设固定上限，0 表示关闭；实际完成频率见通信诊断。应用触觉频率会统一替换独立力字段查询配置；影响本设备所有浏览器，不保存 Flash。</p>{Boolean(device.connection.polling_uncertain)&&<p className="error">上次查询设置未确认，请重新设置或等待后端确认。</p>}</section>;
 }

@@ -729,3 +729,16 @@ def test_one_hundred_lifecycle_cycles_leak_no_admin_threads():
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_echo_cannot_start_while_inactive_or_on_unverified_feedback_model(node_rig):
+    node, _ = node_rig
+    result = node.set_parameters_atomically([Parameter("angle_echo_test", value=True)])
+    assert not result.successful
+    assert not node.get_parameter("angle_echo_test").value
+    node.trigger_configure()
+    node.trigger_activate()
+    result = node.set_parameters_atomically([Parameter("angle_echo_test", value=True)])
+    assert not result.successful
+    assert node._active
+    assert not node.get_parameter("angle_echo_test").value

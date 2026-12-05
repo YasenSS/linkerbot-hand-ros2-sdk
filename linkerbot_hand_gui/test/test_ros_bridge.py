@@ -79,6 +79,9 @@ class TestDriver(LifecycleNode):
         self.subscription = self.create_subscription(
             HandJointCommand, "~/command/angles", self.command, COMMAND_QOS
         )
+        if model == "o30":
+            self.declare_parameter("angle_echo_test", False)
+            self.declare_parameter("command_rate_hz", 250.0)
         self.timer = self.create_timer(0.02, self.publish)
         if model == "l6":
             self.declare_parameter("transport_json", "")
@@ -228,6 +231,16 @@ async def test_ros_graph_websocket_command_tactile_and_cleanup(monkeypatch):
                     sum(sub.topic_name == topic for sub in runtime.node.subscriptions)
                     == 1
                 )
+        right_binding = runtime.node.bindings["/web_right/hand"]
+        await wait_for(
+            lambda: store.devices["/web_right/hand"].connection.get(
+                "angle_echo_configurable"
+            )
+        )
+        await asyncio.to_thread(right_binding.client.set_angle_echo, True)
+        assert drivers[1].get_parameter("angle_echo_test").value is True
+        await asyncio.to_thread(right_binding.client.set_angle_echo, False)
+        assert drivers[1].get_parameter("angle_echo_test").value is False
         binding = runtime.node.bindings["/web_left/hand"]
         await wait_for(
             lambda: store.devices["/web_left/hand"].connection.get(
@@ -432,6 +445,26 @@ async def test_ros_graph_websocket_command_tactile_and_cleanup(monkeypatch):
             )
             result = await next_message(ws, lambda value: value["type"] == "result")
             assert not result["ok"]
+            assert len(drivers[0].commands) == 1
+            current = store.devices[left["id"]]
+            await ws.send_json(
+                {
+                    "nonce": hello["nonce"],
+                    "request_id": 4,
+                    "device": current.name,
+                    "epoch": current.epoch,
+                    "generation": current.generation,
+                    "action": "polling",
+                    "angles_enabled": True,
+                    "force_enabled": True,
+                    "angles_hz": 1600.0,
+                    "force_hz": 1200.0,
+                }
+            )
+            result = await next_message(ws, lambda value: value["type"] == "result")
+            assert result["ok"], result
+            assert drivers[0].get_parameter("angles_hz").value == 1600.0
+            assert drivers[0].get_parameter("force_hz").value == 1200.0
             assert len(drivers[0].commands) == 1
             await ws.close()
             await wait_for(lambda: not store.sessions)

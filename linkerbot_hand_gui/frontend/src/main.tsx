@@ -121,7 +121,7 @@ function Controls({ device, connected, send, notify, finger, percent, setFinger,
   const current = useRef(device); current.current = device;
   const mounted = useRef(false), blocked = useRef(false), pausingRef = useRef(false);
   const queue = useRef<LiveTargets<{ index: number; value: number }> | null>(null);
-  const disabled = !connected || device.detail === false || !device.ready || device.paused || device.busy || pausing;
+  const disabled = !connected || device.detail === false || !device.ready || device.paused || device.busy || pausing || Boolean(device.connection.angle_echo_test);
   blocked.current = disabled || pausingRef.current;
   const callbacks = useRef({ send, notify }); callbacks.current = { send, notify };
   useEffect(() => {
@@ -194,8 +194,8 @@ function Controls({ device, connected, send, notify, finger, percent, setFinger,
       {(device.capabilities?.joints || []).map((joint, index) => (finger === "all" || joint.name.split("_")[0] === finger) && <JointRow percent={percent} key={`${joint.name}:${disabled}:${percent}`} joint={joint} actual={device.streams.angles?.data.raw[index] ?? null} target={device.target?.[index] ?? null} disabled={disabled || (percent && !joint.percent_mapping.supported)} send={value => edit(index, value)} cancel={() => queue.current?.clear()} />)}
       {!device.capabilities && <p className="empty-inline">等待设备能力信息</p>}
     </div>
-    <div className="controls-footer"><span>{!connected ? '连接已断开' : device.connection.angles_hz === 0 ? '角度查询已关闭，控制禁用' : device.paused ? '发送已暂停' : device.busy ? '另一浏览器正在控制' : !device.ready ? '等待有效设备反馈与就绪状态' : '滑动实时发送 · 最高 25Hz / 数值回车发送'}</span>
-      <button className={`button ${device.paused ? '' : 'danger'}`} onClick={() => void pause()} disabled={!connected || pausing}>{device.paused ? '恢复发送' : '暂停发送'}</button></div>
+    <div className="controls-footer"><span>{!connected ? '连接已断开' : device.connection.angles_hz === 0 ? '角度查询已关闭，控制禁用' : device.paused ? '发送已暂停' : device.busy ? '另一浏览器正在控制' : !device.ready ? '等待有效设备反馈与就绪状态' : '滑动实时发送 · 仅发送最新目标 / 数值回车发送'}</span>
+      <button className={`button ${device.paused ? '' : 'danger'}`} onClick={() => void pause()} disabled={!connected || pausing || Boolean(device.connection.angle_echo_test)}>{device.paused ? '恢复发送' : '暂停发送'}</button></div>
   </section>;
 }
 
@@ -276,7 +276,7 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
         (r.source === 'tactile_sensors' && r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
     {tab === 'diagnostics' && <Diagnostics device={device} />}
     {tab === 'info' && device.capabilities?.identity.protocol_name.toLowerCase().includes('hop') && <CANSettings key={`${device.id}:${device.epoch}:${device.generation}`} device={device} connected={connected} send={send} />}
-    {tab === 'info' && <div id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl className="device-info-grid">
+    {<div hidden={tab !== 'info'} id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl className="device-info-grid">
       {[
         ['设备端点', device.id], ['当前协议', protocol(device)],
         ['设备序列号', device.capabilities?.identity.serial_number || '未提供'], ['传感器型号', sensorModel(device)],

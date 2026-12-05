@@ -6,8 +6,8 @@
 from __future__ import annotations
 
 import threading
-from dataclasses import replace
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any, Protocol
 
 import rclpy
@@ -22,9 +22,11 @@ from rclpy.executors import (
 from rclpy.lifecycle import LifecycleNode, LifecycleState, TransitionCallbackReturn
 from rclpy.parameter import Parameter
 
-from .discovery_diagnostics import candidate_context, exception_details
-from .can_settings import configure_can
 from linkerbot_hand_msgs.srv import ConfigureCAN
+
+from .angle_echo_test import AngleEchoTest
+from .can_settings import configure_can
+from .discovery_diagnostics import candidate_context, exception_details
 from .driver_config import (
     DriverConfiguration,
     read_driver_configuration,
@@ -61,6 +63,7 @@ class LinkerbotHandNode(LifecycleNode):
             raise ValidationError("ROS discovery requires a verified SDK candidate")
         super().__init__("linkerbot_hand", **kwargs)
         self._parameter_lock = threading.RLock()
+        self._angle_echo = AngleEchoTest()
         self._parameter_update_in_progress = False
         self._parameter_fault: str | None = None
         self._discovered_capabilities = (
@@ -96,9 +99,12 @@ class LinkerbotHandNode(LifecycleNode):
                 "transport_json": "",
             }
         declare_driver_parameters(self, defaults=identity_defaults)
+        self.declare_parameter("angle_echo_test", False)
         channel = discovery_candidate.channel if discovery_candidate else None
         self._can_channel = channel
-        self.create_service(ConfigureCAN, "~/can_configuration", self._can_configuration)
+        self.create_service(
+            ConfigureCAN, "~/can_configuration", self._can_configuration
+        )
         for name, value in (
             ("discovered_backend", channel.provider if channel else ""),
             ("discovered_channel", channel.name if channel else ""),
@@ -175,9 +181,18 @@ class LinkerbotHandNode(LifecycleNode):
 
     def _can_configuration(self, request, response):
         try:
+            if self._angle_echo.enabled:
+                raise RuntimeError("请先关闭当前角度收发测试，再操作通信配置")
             if not self._active or self._configuration is None:
                 raise RuntimeError("驱动尚未激活")
-            configure_can(self._require_device(), self._configuration, self._can_channel, request, response, self._adopt_can_device)
+            configure_can(
+                self._require_device(),
+                self._configuration,
+                self._can_channel,
+                request,
+                response,
+                self._adopt_can_device,
+            )
             response.success = True
         except Exception as error:
             response.message = str(error)
@@ -185,7 +200,9 @@ class LinkerbotHandNode(LifecycleNode):
 
     def _adopt_can_device(self, device, config):
         caps = device.get_capabilities()
-        configuration = replace(self._configuration, device_config=config, declared_capabilities=caps)
+        configuration = replace(
+            self._configuration, device_config=config, declared_capabilities=caps
+        )
         validate_polling_plan(caps, configuration.polling_plan)
         self._interfaces.deactivate()
         device.start_polling(configuration.polling_plan)
@@ -209,6 +226,8 @@ class LinkerbotHandNode(LifecycleNode):
             self.get_logger().error("activate failed: hand is not configured")
             return TransitionCallbackReturn.FAILURE
         try:
+            if self.get_parameter("angle_echo_test").value:
+                raise RuntimeError("收发测试须在驱动激活后手动开启")
             device.open()
             capabilities = device.get_capabilities()
             validate_polling_plan(capabilities, configuration.polling_plan)
@@ -310,6 +329,14 @@ class LinkerbotHandNode(LifecycleNode):
             return SetParametersResult(
                 successful=False, reason="incomplete recovery requires cleanup"
             )
+        echo = next(
+            (p.value for p in parameters if p.name == "angle_echo_test"),
+            self.get_parameter("angle_echo_test").value,
+        )
+        if type(echo) is not bool:
+            return SetParametersResult(
+                successful=False, reason="angle_echo_test must be bool"
+            )
         prepared = prepare_parameter_update(
             parameters,
             self._configuration,
@@ -317,10 +344,40 @@ class LinkerbotHandNode(LifecycleNode):
             error_text=self._error_text,
             discovered_capabilities=self._discovered_capabilities,
         )
-        if not prepared.result.successful or prepared.configuration is None:
+        if not prepared.result.successful:
             return prepared.result
         try:
-            if self._active and self._device is not None:
+            if echo:
+                if not self._active or self._device is None:
+                    raise RuntimeError("收发测试须在驱动激活后手动开启")
+                if (
+                    self._angle_echo.enabled
+                    and prepared.configuration is not None
+                    and prepared.configuration != self._configuration
+                ):
+                    raise RuntimeError("请先关闭当前角度收发测试，再修改驱动频率")
+                if (
+                    not self._angle_echo.enabled
+                    and self._interfaces
+                    and self._interfaces.management
+                    and self._interfaces.management.busy
+                ):
+                    raise RuntimeError("请等待已有管理操作完成后开启收发测试")
+                if (
+                    not self._angle_echo.enabled
+                    and self._interfaces
+                    and self._interfaces.commands
+                    and self._interfaces.commands.has_unfinished_commands
+                ):
+                    raise RuntimeError("请等待已有控制命令完成后开启收发测试")
+                AngleEchoTest.validate(
+                    self._device, prepared.configuration or self._configuration
+                )
+            if (
+                self._active
+                and self._device is not None
+                and prepared.configuration is not None
+            ):
                 validate_polling_plan(
                     self._device.get_capabilities(), prepared.configuration.polling_plan
                 )
@@ -399,7 +456,23 @@ class LinkerbotHandNode(LifecycleNode):
                 lambda name: self.get_parameter(name).value,
                 discovered_capabilities=self._discovered_capabilities,
             )
-            if updated != previous:
+            if (
+                updated == previous
+                and self._angle_echo.enabled
+                and any(
+                    p.name == "angle_echo_test" and p.value is True for p in parameters
+                )
+            ):
+                # Renewing a lease changes no runtime configuration. A failed
+                # renewal must not trigger configuration rollback or shutdown.
+                try:
+                    self._angle_echo.renew()
+                    return result
+                except Exception as error:
+                    return SetParametersResult(successful=False, reason=str(error))
+            if updated != previous or any(
+                p.name == "angle_echo_test" for p in parameters
+            ):
                 runtime_attempted = True
                 self._apply_runtime_configuration(updated)
             return result
@@ -413,7 +486,9 @@ class LinkerbotHandNode(LifecycleNode):
             recovery_errors = []
             if runtime_attempted and previous is not None:
                 try:
-                    self._apply_runtime_configuration(previous)
+                    self._apply_runtime_configuration(
+                        previous, echo_enabled=before["angle_echo_test"].value
+                    )
                 except Exception as recovery_error:
                     recovery_errors.append(
                         f"runtime rollback failed: {self._error_text(recovery_error)}"
@@ -438,9 +513,23 @@ class LinkerbotHandNode(LifecycleNode):
             self.get_logger().error(f"parameter update failed: {reason}")
             return SetParametersResult(successful=False, reason=reason)
 
-    def _apply_runtime_configuration(self, configuration: DriverConfiguration) -> None:
+    def _apply_runtime_configuration(
+        self, configuration: DriverConfiguration, *, echo_enabled=None
+    ) -> None:
+        if echo_enabled is None:
+            echo_enabled = self.get_parameter("angle_echo_test").value
         if self._active and self._device is not None:
-            self._device.start_polling(configuration.polling_plan)
+            if (
+                echo_enabled
+                and self._angle_echo.enabled
+                and configuration == self._configuration
+            ):
+                self._angle_echo.renew()
+            else:
+                self._angle_echo.stop(configuration.device_config.shutdown_timeout_s)
+                self._device.start_polling(configuration.polling_plan)
+                if echo_enabled:
+                    self._angle_echo.start(self._device, configuration)
         if self._interfaces is not None:
             self._interfaces.apply_rates(configuration)
         self._configuration = configuration
@@ -530,6 +619,15 @@ class LinkerbotHandNode(LifecycleNode):
             return False
 
     def _stop_polling(self) -> bool:
+        try:
+            self._angle_echo.stop(
+                self._configuration.device_config.shutdown_timeout_s
+                if self._configuration
+                else 2.0
+            )
+        except Exception as error:
+            self._log_device_failure("angle echo stop", error)
+            return False
         if self._device is None:
             return True
         try:

@@ -8,6 +8,7 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from linkerbot_hand import (
@@ -101,6 +102,7 @@ class ManagementInterface:
         self._track = track
         self._shutdown_timeout_s = shutdown_timeout_s
         self._gate = gate
+        self._test_admission = CallbackGate(name=f"{node.get_name()}-management-test")
         self._worker = AdminWorker(
             capacity=worker_capacity,
             name=f"{node.get_name()}-admin",
@@ -205,13 +207,23 @@ class ManagementInterface:
             )
 
     def _add_service(self, service_type: Any, name: str, callback: Any) -> None:
+        def guarded(request, response):
+            # The test switch refuses to start while a callback is admitted.
+            # Do not hold the parameter lock while a slow SDK read completes.
+            with self._test_admission.admit():
+                return callback(request, response)
+
         service = self._node.create_service(
             service_type,
             name,
-            callback,
+            guarded,
             callback_group=self._callback_group,
         )
         self._services.append(service)
+
+    @property
+    def busy(self) -> bool:
+        return self._test_admission.in_flight > 0
 
     def _get_device_info(
         self,
@@ -421,7 +433,10 @@ class ManagementInterface:
     ) -> bool:
         """Reject work the gate refused or the lifecycle no longer accepts."""
 
-        if admitted and self._is_active():
+        lock = getattr(self._node, "_parameter_lock", None)
+        with lock if lock is not None else nullcontext():
+            ready = admitted and self._is_active()
+        if ready:
             return True
         if accepted_field:
             response.accepted = False

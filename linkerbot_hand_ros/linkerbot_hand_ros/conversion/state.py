@@ -116,14 +116,19 @@ def update_angle_message(
     joint_count = len(capabilities.joints)
     if len(sample.raw) != joint_count or len(message.raw) != joint_count:
         raise ValidationError("angle sample shape does not match reusable message")
+    raw_values, percent_values = message.raw, message.percent
+    physical_values = message.physical_rad
+    percent_valid, physical_valid = message.percent_valid, message.physical_rad_valid
+    sample_raw, sample_percent = sample.raw, sample.percent
+    sample_physical = sample.physical_rad
     for index in range(joint_count):
-        percent = sample.percent[index]
-        physical_rad = sample.physical_rad[index]
-        message.raw[index] = float(sample.raw[index])
-        message.percent[index] = 0.0 if percent is None else percent
-        message.percent_valid[index] = percent is not None
-        message.physical_rad[index] = 0.0 if physical_rad is None else physical_rad
-        message.physical_rad_valid[index] = physical_rad is not None
+        percent = sample_percent[index]
+        physical_rad = sample_physical[index]
+        raw_values[index] = float(sample_raw[index])
+        percent_values[index] = 0.0 if percent is None else percent
+        percent_valid[index] = percent is not None
+        physical_values[index] = 0.0 if physical_rad is None else physical_rad
+        physical_valid[index] = physical_rad is not None
     update_sample_metadata_message(
         message.meta,
         sample.meta,

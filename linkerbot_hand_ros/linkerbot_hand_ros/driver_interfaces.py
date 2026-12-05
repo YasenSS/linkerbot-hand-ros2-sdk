@@ -9,7 +9,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
 
-from diagnostic_msgs.msg import DiagnosticArray
+from diagnostic_msgs.msg import DiagnosticArray, KeyValue
 from linkerbot_hand import (
     AngleFeedbackPolicy,
     DeviceCapabilities,
@@ -217,23 +217,39 @@ class DriverInterfaces:
                 device = self._device()
                 capabilities = device.get_capabilities()
                 channel = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
-                if (not capabilities.identity.sensor_variant and channel and channel.device_queried
-                        and channel.payload_projection is SampleProjection.TACTILE_DESCRIPTOR):
+                if (
+                    not capabilities.identity.sensor_variant
+                    and channel
+                    and channel.device_queried
+                    and channel.payload_projection
+                    is SampleProjection.TACTILE_DESCRIPTOR
+                ):
                     snapshot = device.get_snapshot()
                     generation = snapshot.connection_generation
                     force = snapshot.force
                     if self._sensor_probe_generation != generation:
                         self._sensor_probe_generation = generation
                         self._sensor_variant = None
-                    if force and force.meta.valid and force.meta.connection_generation == generation:
-                        types = dict.fromkeys(sensor.metadata.sensor_type for sensor in force.sensors)
+                    if (
+                        force
+                        and force.meta.valid
+                        and force.meta.connection_generation == generation
+                    ):
+                        types = dict.fromkeys(
+                            sensor.metadata.sensor_type for sensor in force.sensors
+                        )
                         if types:
                             if len(types) > 1:
-                                types.pop('NO_SENSOR', None)
-                            self._sensor_variant = ', '.join(types)
+                                types.pop("NO_SENSOR", None)
+                            self._sensor_variant = ", ".join(types)
                     if self._sensor_variant:
-                        capabilities = replace(capabilities, identity=replace(
-                            capabilities.identity, sensor_variant=self._sensor_variant))
+                        capabilities = replace(
+                            capabilities,
+                            identity=replace(
+                                capabilities.identity,
+                                sensor_variant=self._sensor_variant,
+                            ),
+                        )
                 self._require_snapshot().publish_capabilities_if_changed(capabilities)
             except Exception as error:
                 self._node.get_logger().error(
@@ -265,6 +281,11 @@ class DriverInterfaces:
                     active=self._is_active(),
                     health=self._device().get_health(),
                 )
+                echo = getattr(self._node, "_angle_echo", None)
+                if echo is not None:
+                    status.values.extend(
+                        KeyValue(key=k, value=v) for k, v in echo.status().items()
+                    )
                 message = DiagnosticArray()
                 message.header.stamp = self._node.get_clock().now().to_msg()
                 message.status = [status]
@@ -369,7 +390,7 @@ class DriverInterfaces:
         self.commands = CommandInterface(
             self._node,
             device=self._device,
-            is_active=self._is_active,
+            is_active=self._commands_allowed,
             on_accepted=self._metrics.record_command_success,
             on_error=self._record_command_error,
             shutdown_timeout_s=self._configuration.device_config.shutdown_timeout_s,
@@ -378,7 +399,7 @@ class DriverInterfaces:
             self._node,
             capabilities=self._configuration.declared_capabilities,
             device=self._device,
-            is_active=self._is_active,
+            is_active=self._commands_allowed,
             track=self._require_commands().track,
             shutdown_timeout_s=self._configuration.device_config.shutdown_timeout_s,
             worker_capacity=(self._configuration.device_config.discrete_queue_capacity),
@@ -409,6 +430,10 @@ class DriverInterfaces:
         exception = error if isinstance(error, Exception) else RuntimeError(str(error))
         self._metrics.record_command_error(exception)
         self._node.get_logger().error(f"command rejected: {self._error_text(error)}")
+
+    def _commands_allowed(self):
+        echo = getattr(self._node, "_angle_echo", None)
+        return self._is_active() and not (echo is not None and echo.enabled)
 
     def _require_snapshot(self) -> SnapshotPublisher:
         if self.snapshot is None:

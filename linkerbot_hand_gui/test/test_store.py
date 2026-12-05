@@ -123,6 +123,13 @@ def test_replay_is_rejected(rig):
     assert len(client.calls) == 1
 
 
+def test_sequential_edits_do_not_require_a_minimum_interval(rig):
+    store, device, client, session, _ = rig
+    store.operate(session, request(device, 1, value=101))
+    store.operate(session, request(device, 2, index=2, value=103))
+    assert client.calls == [[101, 20, 30, 40, 50, 60], [101, 20, 103, 40, 50, 60]]
+
+
 def test_lease_preserves_only_accepted_targets_then_expires(rig):
     store, device, client, session, now = rig
     store.operate(session, request(device, 1, value=101))
@@ -525,7 +532,12 @@ def test_failed_query_switch_blocks_control_until_settings_are_confirmed(rig):
     assert not client.calls
 
 
-def test_frequency_update_passes_validated_rates_without_motion(rig):
+@pytest.mark.parametrize(
+    "angle_hz, force_hz", [(75, 20), (1600, 1200), (100000, 2500.5)]
+)
+def test_frequency_update_passes_validated_rates_without_motion(
+    rig, angle_hz, force_hz
+):
     store, device, client, session, _ = rig
     device.connection["polling_configurable"] = True
     received = []
@@ -542,11 +554,13 @@ def test_frequency_update_passes_validated_rates_without_motion(rig):
             action="polling",
             angles_enabled=True,
             force_enabled=True,
-            angles_hz=75,
-            force_hz=20,
+            angles_hz=angle_hz,
+            force_hz=force_hz,
         ),
     )
-    assert received == [(True, True, {"angles_hz": 75.0, "force_hz": 20.0})]
+    assert received == [
+        (True, True, {"angles_hz": float(angle_hz), "force_hz": float(force_hz)})
+    ]
     assert not client.calls
     with pytest.raises(RequestError, match="频率"):
         store.operate(
@@ -558,6 +572,28 @@ def test_frequency_update_passes_validated_rates_without_motion(rig):
                 angles_enabled=True,
                 force_enabled=True,
                 angles_hz=float("nan"),
+            ),
+        )
+
+
+@pytest.mark.parametrize("field", ["angles_hz", "force_hz"])
+@pytest.mark.parametrize(
+    "value",
+    [float("nan"), float("inf"), -float("inf"), -1, True, "1600", None, 10**400],
+)
+def test_invalid_query_frequency_is_rejected_before_backend_call(rig, field, value):
+    store, device, client, session, _ = rig
+    device.connection["polling_configurable"] = True
+    client.set_polling = lambda *a, **kw: pytest.fail("must not reach backend")
+    with pytest.raises(RequestError, match="有限非负数"):
+        store.operate(
+            session,
+            request(
+                device,
+                action="polling",
+                angles_enabled=True,
+                force_enabled=True,
+                **{field: value},
             ),
         )
 
@@ -619,3 +655,27 @@ def test_old_polling_failure_preserves_reconnected_state(rig):
         )
     assert epochs == [device.epoch]
     assert not device.connection.get("polling_uncertain")
+
+
+def test_echo_test_is_explicit_exclusive_and_does_not_submit_browser_angles(rig):
+    store, device, client, session, _now = rig
+    device.connection["angle_echo_configurable"] = True
+    calls = []
+    client.set_angle_echo = lambda enabled: (
+        calls.append(enabled) or {"angle_echo_test": enabled}
+    )
+    store.operate(session, request(device, action="angle_echo_test", enabled=True))
+    assert calls == [True]
+    assert device.connection["angle_echo_test"] is True
+    with pytest.raises(RequestError, match="先关闭"):
+        store.operate(
+            session, request(device, request_id=2, action="angle", index=0, value=50)
+        )
+    other = store.open_session()
+    with pytest.raises(RequestError, match="另一浏览器"):
+        store.operate(other, request(device, action="angle_echo_test", enabled=True))
+    store.operate(
+        session, request(device, request_id=3, action="angle_echo_test", enabled=False)
+    )
+    assert calls == [True, False]
+    assert not client.calls

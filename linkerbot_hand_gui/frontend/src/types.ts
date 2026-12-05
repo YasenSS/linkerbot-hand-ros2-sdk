@@ -14,7 +14,7 @@ export interface Capabilities {
   revision: string;
   identity: { model: string; side: string; verified: boolean; reported_side: string; has_reported_side: boolean; protocol_name: string; sensor_variant: string; serial_number: string; firmware?: string; mechanical_revision?: string };
   joints: Joint[];
-  commands: { semantic: string; channel_names: string[]; raw_ranges: Range[] }[];
+  commands: { returns_current_state?: boolean; semantic: string; channel_names: string[]; raw_ranges: Range[] }[];
   telemetry: { semantic: string; raw_unit: string; stale_after_s: number; payload_projection: string }[];
   transport: { kind: string; addressing_note: string };
   firmware_unsupported_telemetry: string[];

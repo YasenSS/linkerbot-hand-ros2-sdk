@@ -10,6 +10,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
@@ -283,6 +284,11 @@ class CommandInterface:
         with self._lock:
             return len(self._tracked)
 
+    @property
+    def has_unfinished_commands(self) -> bool:
+        with self._lock:
+            return any(not tracked.handle.done for tracked in self._tracked.values())
+
     def _handle_angles(self, message: HandJointCommand) -> None:
         self._route(lambda: route_joint_command(self._device(), message))
 
@@ -294,6 +300,11 @@ class CommandInterface:
         self._route(lambda: route_raw_command(self._device(), semantic, message))
 
     def _route(self, submit: Callable[[], RoutedCommand]) -> None:
+        lock = getattr(self._node, "_parameter_lock", None)
+        with lock if lock is not None else nullcontext():
+            self._route_locked(submit)
+
+    def _route_locked(self, submit: Callable[[], RoutedCommand]) -> None:
         driver_received_at = time.monotonic()
         if not self._is_active():
             self._on_error(RuntimeError("lifecycle node is not active"))

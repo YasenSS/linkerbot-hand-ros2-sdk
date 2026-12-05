@@ -50,6 +50,7 @@ _FORCE_FIELDS = (
     "t",
 )
 _VECTOR_RATES = tuple(f"force_{name}_hz" for name in ("xyz", "xs", "ys", "zs", "t"))
+_ECHO_PARAMETERS = ("angle_echo_test", "command_rate_hz")
 _PARAMETERS = (
     "transport_json",
     "protocol",
@@ -88,6 +89,9 @@ class WebCommandClient(HandCommandClient):
 
     def set_polling(self, angles_enabled, force_enabled, **rates):
         return self.configure_polling(angles_enabled, force_enabled, **rates)
+
+    def set_angle_echo(self, enabled):
+        return self.configure_angle_echo(enabled)
 
 
 @dataclass
@@ -280,9 +284,16 @@ class RosBridge(Node):
             on_status_batch=statuses,
         )
         binding = Binding(signature, client)
+
         def configure_can(action, mode, brs, save, serial):
-            response = self._call_parameters(binding, binding.can_settings,
-                ConfigureCAN.Request(action=action, mode=mode, brs=brs, save=save, serial_number=serial), timeout=12.0)
+            response = self._call_parameters(
+                binding,
+                binding.can_settings,
+                ConfigureCAN.Request(
+                    action=action, mode=mode, brs=brs, save=save, serial_number=serial
+                ),
+                timeout=12.0,
+            )
             if not response.success:
                 raise RuntimeError(response.message)
             return to_wire(response)
@@ -294,6 +305,9 @@ class RosBridge(Node):
         client.configure_polling = lambda angles, force, **rates: self._set_polling(
             root, binding, angles, force, **rates
         )
+        client.configure_angle_echo = lambda enabled: self._set_angle_echo(
+            binding, enabled
+        )
         try:
             self.store.add(root, client)
         except Exception:
@@ -301,7 +315,9 @@ class RosBridge(Node):
             raise
         self.bindings[root] = binding
         try:
-            binding.can_settings = self.create_client(ConfigureCAN, f'{root}/can_configuration')
+            binding.can_settings = self.create_client(
+                ConfigureCAN, f"{root}/can_configuration"
+            )
             for kind, topic, stream, qos in _STREAMS:
                 binding.subscriptions.append(
                     self.create_subscription(
@@ -410,7 +426,14 @@ class RosBridge(Node):
         binding.requested_at = now
         names = [
             k
-            for k in (*_PARAMETERS, "discovered_backend", "discovered_channel")
+            for k in (
+                *_PARAMETERS,
+                *_ECHO_PARAMETERS,
+                "discovered_backend",
+                "discovered_channel",
+            )
+            if k not in _ECHO_PARAMETERS
+            or (binding.declared_parameters and k in binding.declared_parameters)
             if k not in (*_VECTOR_RATES, "discovered_backend", "discovered_channel")
             or (binding.declared_parameters and k in binding.declared_parameters)
         ]
@@ -438,6 +461,8 @@ class RosBridge(Node):
                     values[name] = value.integer_value
                 elif value.type == 4:
                     values[name] = value.string_value
+                elif value.type == 1:
+                    values[name] = value.bool_value
             try:
                 transport = json.loads(values.pop("transport_json", "{}"))
                 if not isinstance(transport, dict):
@@ -482,6 +507,7 @@ class RosBridge(Node):
                 if configurable:
                     remember_rates(binding.resume_rates, values)
                 values.update(
+                    angle_echo_configurable="angle_echo_test" in values,
                     polling_configurable=configurable,
                     polling_uncertain=not configurable,
                     angles_resume_hz=binding.resume_rates.get("angles_hz", 50.0),
@@ -499,6 +525,27 @@ class RosBridge(Node):
                         self.store.devices[root].connection = values
 
         binding.pending.add_done_callback(complete)
+
+    def _set_angle_echo(self, binding, enabled):
+        if "angle_echo_test" not in (binding.declared_parameters or ()):
+            raise RuntimeError("当前驱动未提供角度收发测试，请更新驱动")
+        with binding.settings_lock:
+            binding.settings_revision += 1
+            binding.settings_busy = True
+        try:
+            request = SetParametersAtomically.Request(
+                parameters=[
+                    Parameter("angle_echo_test", value=enabled).to_parameter_msg()
+                ]
+            )
+            result = self._call_parameters(binding, binding.setter, request).result
+            if not result.successful:
+                raise RuntimeError(result.reason or "驱动拒绝收发测试设置")
+            return {"angle_echo_test": enabled}
+        finally:
+            with binding.settings_lock:
+                binding.settings_revision += 1
+                binding.settings_busy = False
 
     @staticmethod
     def _call_parameters(binding, client, request, timeout=2.0):

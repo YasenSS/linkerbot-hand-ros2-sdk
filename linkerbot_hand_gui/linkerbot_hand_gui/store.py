@@ -62,7 +62,6 @@ class Device:
     paused: bool = False
     owner: str | None = None
     lease_until: float = 0.0
-    last_edit_at: float = -math.inf
     target: list[float] | None = None
     present: bool = True
     last_publication: str | None = None
@@ -296,7 +295,7 @@ class StateStore:
         if device.owner and self.clock() >= device.lease_until:
             self._release(device)
         ready = self._ready(device, backend_ready)
-        if not ready:
+        if not ready and not device.connection.get("angle_echo_test"):
             self._release(device)
         streams = {}
         telemetry = (device.capabilities or {}).get("telemetry", [])
@@ -412,6 +411,8 @@ class StateStore:
         if type(angles) is not bool or type(force) is not bool:
             raise RequestError("查询开关必须是布尔值")
         with self.lock:
+            if device.connection.get("angle_echo_test"):
+                raise RequestError("请先关闭当前角度收发测试，再修改查询配置")
             if (
                 self.devices.get(device.name) is not device
                 or device.epoch != request.get("epoch")
@@ -429,13 +430,15 @@ class StateStore:
         for key in ("angles_hz", "force_hz"):
             if key in request:
                 value = request[key]
-                if (
-                    type(value) not in (int, float)
-                    or not math.isfinite(value)
-                    or not 0 <= value <= 1000
-                ):
-                    raise RequestError("查询频率必须在 0–1000 Hz 内，0 表示关闭")
-                rates[key] = float(value)
+                if type(value) not in (int, float):
+                    raise RequestError("查询频率须为有限非负数，0 表示关闭")
+                try:
+                    rate = float(value)
+                except OverflowError as error:
+                    raise RequestError("查询频率须为有限非负数，0 表示关闭") from error
+                if not math.isfinite(rate) or rate < 0:
+                    raise RequestError("查询频率须为有限非负数，0 表示关闭")
+                rates[key] = rate
                 if (value > 0) != (angles if key == "angles_hz" else force):
                     raise RequestError("查询开关与频率不一致；0 表示关闭")
         try:
@@ -460,6 +463,42 @@ class StateStore:
             device.epoch = secrets.token_hex(12)
             self._release(device)
         return {"action": "polling", **values}
+
+    def _angle_echo_operation(self, device, session, request):
+        enabled = request.get("enabled")
+        if type(enabled) is not bool:
+            raise RequestError("收发测试开关必须是布尔值")
+        with self.lock:
+            if not device.present or not device.connection.get(
+                "angle_echo_configurable"
+            ):
+                raise RequestError("驱动尚未就绪或未提供收发测试")
+            if (
+                device.owner not in (None, session)
+                and self.clock() < device.lease_until
+            ):
+                raise RequestError("另一浏览器正在控制该设备")
+            if enabled and (device.paused or not self._ready(device)):
+                raise RequestError("请先恢复发送并等待有效实测角度")
+            epoch = device.epoch
+        try:
+            values = device.client.set_angle_echo(enabled)
+        except (RuntimeError, ValueError) as error:
+            raise RequestError(str(error)) from error
+        with self.lock:
+            if (
+                self.devices.get(device.name) is not device
+                or device.epoch != epoch
+                or session not in self.sessions
+            ):
+                # No renewal after disconnect; the driver lease stops the test.
+                raise RequestError("设置期间连接或会话变化，测试将在续租超时后停止")
+            device.connection = {**device.connection, **values}
+            self._release(device)
+            if enabled:
+                device.owner = session
+                device.lease_until = self.clock() + 5.0
+        return {"action": "angle_echo_test", **values}
 
     def _device_operation(self, device, session, request):
         action = request["action"]
@@ -519,19 +558,43 @@ class StateStore:
             if not device.control_lock.acquire(blocking=False):
                 raise RequestError("设备执行通道忙，请等待上次操作完成")
         try:
-            if request.get('action') == 'can_configuration':
-                operation = request.get('operation')
-                mode, brs, save = request.get('mode', ''), request.get('brs', False), request.get('save', False)
-                serial = request.get('serial_number', '')
-                if (operation not in ('read', 'mode', 'brs', 'save') or type(brs) is not bool
-                        or type(save) is not bool or not isinstance(serial, str) or mode not in ('', 'can', 'can_fd')):
-                    raise RequestError('无效的通信配置')
+            if request.get("action") == "can_configuration":
+                if device.connection.get("angle_echo_test"):
+                    raise RequestError("请先关闭当前角度收发测试")
+                operation = request.get("operation")
+                mode, brs, save = (
+                    request.get("mode", ""),
+                    request.get("brs", False),
+                    request.get("save", False),
+                )
+                serial = request.get("serial_number", "")
+                if (
+                    operation not in ("read", "mode", "brs", "save")
+                    or type(brs) is not bool
+                    or type(save) is not bool
+                    or not isinstance(serial, str)
+                    or mode not in ("", "can", "can_fd")
+                ):
+                    raise RequestError("无效的通信配置")
                 with self.lock:
-                    if not device.present or (operation != 'read' and device.owner not in (None, session) and self.clock() < device.lease_until):
-                        raise RequestError('设备离线或被其他会话占用')
-                return {'action': 'can_configuration', 'can': device.client.configure_can(operation, mode, brs, save, serial)}
+                    if not device.present or (
+                        operation != "read"
+                        and device.owner not in (None, session)
+                        and self.clock() < device.lease_until
+                    ):
+                        raise RequestError("设备离线或被其他会话占用")
+                return {
+                    "action": "can_configuration",
+                    "can": device.client.configure_can(
+                        operation, mode, brs, save, serial
+                    ),
+                }
             if request.get("action") in ("enable", "disable"):
+                if device.connection.get("angle_echo_test"):
+                    raise RequestError("请先关闭当前角度收发测试")
                 return self._device_operation(device, session, request)
+            if request.get("action") == "angle_echo_test":
+                return self._angle_echo_operation(device, session, request)
             if request.get("action") == "polling":
                 return self._polling_operation(device, session, request)
             # Never wait for a backend while holding the registry lock.
@@ -551,6 +614,12 @@ class StateStore:
                 ):
                     raise RequestError("设备连接或浏览器会话已变化")
                 action = request.get("action")
+                if device.connection.get("angle_echo_test") and action in (
+                    "pause",
+                    "angle",
+                    "resume",
+                ):
+                    raise RequestError("请先关闭当前角度收发测试")
                 if action == "pause":
                     device.paused = True
                     device.epoch = secrets.token_hex(12)
@@ -573,8 +642,6 @@ class StateStore:
                     raise RequestError("不支持的操作")
                 if device.paused or not self._ready(device, backend_ready):
                     raise RequestError("发送已暂停，或尚无有效的设备角度反馈")
-                if self.clock() - device.last_edit_at < 0.04:
-                    raise RequestError("编辑过快，请稍后重新操作")
                 if request.get("generation") != device.generation:
                     raise RequestError("设备连接代次已变化")
                 index, value = request.get("index"), request.get("value")
@@ -614,7 +681,6 @@ class StateStore:
                     )
                 device.owner = session
                 device.lease_until = self.clock() + LEASE_S
-                device.last_edit_at = self.clock()
                 device.target = target
                 device.last_publication = str(publication.user_sequence)
                 if not self._ready(device, backend_ready) or any(
