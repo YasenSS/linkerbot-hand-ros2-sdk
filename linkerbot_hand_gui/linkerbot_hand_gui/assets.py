@@ -46,6 +46,30 @@ _L30_JOINTS = {
     "index_tip": "index_pip",
     "wrist": "wrist_pitch",
 }
+# SDK joint name -> URDF joint name; raw increases toward the upper limit.
+# The left/right URDFs already encode their mirrored rotation axes.
+_O30_JOINTS = {
+    "thumb_rotation": "thumb_cmc_roll",
+    "thumb_roll": "thumb_cmc_yaw",
+    "index_abd": "index_mcp_roll",
+    "middle_abd": "middle_mcp_roll",
+    "ring_abd": "ring_mcp_roll",
+    "pinky_abd": "pinky_mcp_roll",
+    "thumb_root1": "thumb_mcp",
+    "index_root1": "index_mcp_pitch",
+    "middle_root1": "middle_mcp_pitch",
+    "ring_root1": "ring_mcp_pitch",
+    "pinky_root1": "pinky_mcp_pitch",
+    "index_root2": "index_pip",
+    "middle_root2": "middle_pip",
+    "ring_root2": "ring_pip",
+    "pinky_root2": "pinky_pip",
+    "thumb_tip": "thumb_ip",
+    "index_tip": "index_dip",
+    "middle_tip": "middle_dip",
+    "ring_tip": "ring_dip",
+    "pinky_tip": "pinky_dip",
+}
 FINGERS = ("thumb", "index", "middle", "ring", "pinky")
 
 
@@ -140,7 +164,7 @@ class ModelCatalog:
                 )
                 for j in capabilities["joints"]
             )
-            if model == "l30"
+            if model in ("l30", "o30")
             else (),
         )
         if key in self._cache:
@@ -185,32 +209,44 @@ class ModelCatalog:
             "pose_note": "关节映射尚未核对；模型保持初始姿态",
             "tactile_note": "点阵按指腹中央矩形近似定位，第 0 行朝指尖；标量按末节着色",
         }
-        decoder = yaml.safe_load(
-            self.file(
-                relative.split(f"linkerhand_{model}/")[0]
-                + f"linkerhand_{model}/decoder.yaml"
-            ).read_text()
-        )
-        if not isinstance(decoder, dict):
-            raise TypeError("decoder 必须是对象")
         names = tuple(j["name"] for j in capabilities["joints"])
         l30 = model == "l30" and names == tuple(_L30_JOINTS)
-        if l30 or (model in _EXPECTED and names == _EXPECTED[model]):
+        o30 = (
+            model == "o30"
+            and len(names) == len(_O30_JOINTS)
+            and set(names) == set(_O30_JOINTS)
+        )
+        if l30 or o30 or (model in _EXPECTED and names == _EXPECTED[model]):
             joint_nodes = {node.attrib["name"]: node for node in root.findall("joint")}
-            channels = [x.replace("{S}", prefix) for x in decoder["channels"]]
-            if l30:
-                channels = [f"{prefix}h_{_L30_JOINTS[name]}" for name in names]
+            if o30:
+                channels = [_O30_JOINTS[name] for name in names]
+            else:
+                decoder = yaml.safe_load(
+                    self.file(
+                        relative.split(f"linkerhand_{model}/")[0]
+                        + f"linkerhand_{model}/decoder.yaml"
+                    ).read_text()
+                )
+                if not isinstance(decoder, dict):
+                    raise TypeError("decoder 必须是对象")
+                if decoder.get("convention") != "linear-fit-v0":
+                    raise ValueError(f"{model}: unsupported decoder convention")
+                channels = [x.replace("{S}", prefix) for x in decoder["channels"]]
+                if l30:
+                    channels = [f"{prefix}h_{_L30_JOINTS[name]}" for name in names]
             active = {
                 name
                 for name, joint in joint_nodes.items()
                 if joint.get("type") != "fixed" and joint.find("mimic") is None
             }
-            if decoder.get("convention") != "linear-fit-v0" or set(channels) != active:
+            if set(channels) != active:
                 raise ValueError(f"{model}: decoder/URDF joints disagree")
             if len(channels) != len(names):
                 raise ValueError(f"{model}: decoder/capability widths disagree")
             for index, name in enumerate(channels):
                 limit = joint_nodes[name].find("limit")
+                if limit is None:
+                    raise ValueError(f"{name}: missing URDF limit")
                 lower, upper = (
                     float(limit.attrib["lower"]),
                     float(limit.attrib["upper"]),
@@ -225,7 +261,7 @@ class ModelCatalog:
                     "lower": lower,
                     "upper": upper,
                 }
-                if l30:
+                if l30 or o30:
                     raw = capabilities["joints"][index]["raw_angle_range"]
                     if not (
                         math.isfinite(raw["minimum"])
@@ -243,6 +279,11 @@ class ModelCatalog:
             if l30:
                 description["pose_note"] = (
                     "按 SDK 通道语义映射、原始范围与 URDF 限位近似显示，非标定物理角度"
+                )
+            if o30:
+                description["pose_note"] = (
+                    "按 SDK 关节名、raw 范围与 URDF 限位近似显示；"
+                    "弯曲关节 raw=0 伸直、raw=255 弯曲到底，非标定物理角度"
                 )
         self._cache[key] = description
         return description

@@ -1,9 +1,32 @@
 import { describe, expect, it } from 'vitest';
-import { color, defaultTactileField, displayDevice, protocol, regionKey, regionPeak, sensorModel, tactileRegions } from './data';
-import type { Device, Meta } from './types';
+import { color, defaultTactileField, displayDevice, modelJointAngle, protocol, regionKey, regionPeak, sensorModel, tactileRegions } from './data';
+import type { AngleData, Device, Meta, Model } from './types';
 
 const meta: Meta = { sequence: '18446744073709551615', connection_generation: '4', age_s: 0, valid: true, stale: false, origin: 1, within_declared_range: true, collected_at: { sec: 1, nanosec: 0 } };
 function device(streams: Device['streams']): Device { return { streams } as Device; }
+describe('model pose from raw feedback', () => {
+  const flexion = { index: 0, joint: 'thumb_mcp', lower: 0.1, upper: 1.7, raw_minimum: 0, raw_maximum: 255 };
+  const sample = (raw: number | null) => ({ raw: [raw] }) as AngleData;
+  it.each([[0, 0.1], [255, 1.7], [127.5, 0.9], [-1, 0.1], [256, 1.7]])('maps O30 flexion raw %s to %s without percent data', (raw, expected) => {
+    expect(modelJointAngle(flexion, sample(raw))).toBeCloseTo(expected);
+  });
+  it('keeps abduction and existing L30 raw bindings increasing', () => {
+    for (const binding of [{ ...flexion, joint: 'index_mcp_roll' }, { ...flexion, joint: 'lh_index_mcp_pitch' }]) {
+      expect(modelJointAngle(binding, sample(0))).toBeCloseTo(0.1);
+      expect(modelJointAngle(binding, sample(255))).toBeCloseTo(1.7);
+    }
+  });
+  it.each([null, NaN, Infinity])('ignores missing or invalid raw %s', raw => {
+    expect(modelJointAngle(flexion, sample(raw))).toBeUndefined();
+  });
+  it('keeps percent mappings for existing model bindings', () => {
+    const binding: NonNullable<Model['binding']>[number] = { index: 0, joint: 'lh_index', lower: 0, upper: 1.5 };
+    const angles = { raw: [100], percent: [0], percent_valid: [true] } as AngleData;
+    expect(modelJointAngle(binding, angles)).toBe(1.5);
+    expect(modelJointAngle(binding, { ...angles, percent: [100] })).toBe(0);
+    expect(modelJointAngle(binding, { ...angles, percent_valid: [false] })).toBeUndefined();
+  });
+});
 describe('device identity', () => {
   it.each([['legacy', 'can', 'CAN'], ['legacy', 'can_fd', 'CAN FD'], ['HOP', 'can', 'HOP CAN'], ['HOP', 'can_fd', 'HOP CAN FD']])('shows %s on %s', (name, kind, expected) => {
     expect(protocol({ capabilities: { identity: { protocol_name: name }, transport: { kind } } } as Device)).toBe(expected);

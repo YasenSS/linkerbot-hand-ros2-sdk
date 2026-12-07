@@ -1,4 +1,4 @@
-import type { Device, ForceSensor, Meta, Payload, Region, Sensor } from './types';
+import type { AngleData, Device, ForceSensor, Meta, Model, Payload, Region, Sensor } from './types';
 
 export const fingerNames: Record<string, string> = { thumb: '拇指', index: '食指', middle: '中指', ring: '无名指', pinky: '小指', palm: '手掌' };
 const jointLabels: Record<string, string> = {
@@ -19,6 +19,19 @@ export function title(device: Device) {
   return `${identity?.model || '待识别设备'} ${side === 'left' ? '左手' : side === 'right' ? '右手' : '侧别待确认'}`;
 }
 export function finite(value: unknown): value is number { return typeof value === 'number' && Number.isFinite(value); }
+export function modelJointAngle(binding: NonNullable<Model['binding']>[number], angles: AngleData): number | undefined {
+  let ratio: number;
+  if (finite(binding.raw_minimum) && finite(binding.raw_maximum) && binding.raw_maximum > binding.raw_minimum) {
+    const raw = angles.raw[binding.index];
+    if (!finite(raw)) return;
+    ratio = Math.max(0, Math.min(1, (raw - binding.raw_minimum) / (binding.raw_maximum - binding.raw_minimum)));
+  } else {
+    const percent = angles.percent[binding.index];
+    if (!angles.percent_valid[binding.index] || !finite(percent)) return;
+    ratio = (100 - Math.max(0, Math.min(100, percent))) / 100;
+  }
+  return binding.lower + ratio * (binding.upper - binding.lower);
+}
 export function format(value: unknown): string { return finite(value) ? Number(value.toFixed(3)).toString() : '—'; }
 export function ageText(value: number | null | undefined) { return finite(value) ? `${Math.round(value * 1000)} ms` : '未收到'; }
 export function protocol(device: Device) {

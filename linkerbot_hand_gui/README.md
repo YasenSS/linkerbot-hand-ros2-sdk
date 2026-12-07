@@ -16,7 +16,7 @@ ros2 launch linkerbot_hand_gui hand_gui.launch.py
 ros2 launch linkerbot_hand_gui hand_gui.launch.py start_drivers:=true
 ```
 
-端口可通过 port:=7092 修改。关节与触觉控制可独立使用；有可用三维模型的型号可在页面点击“获取模型”。模型安装在运行上位机的电脑上。
+端口可通过 port:=7092 修改。关节与触觉控制可独立使用；有可用三维模型的型号可在页面点击“获取模型”。模型安装在运行上位机的电脑上。支持 L6、O6、L20Lite、L30、O30 的左右手模型；O30 按 SDK 关节名绑定 20 个 URDF 关节，随有效角度反馈更新，弯曲关节 raw=0 伸直、raw=255 弯曲到底。模型姿态按 raw 与 URDF 限位近似显示，不代表标定后的物理角度。
 
 如果驱动 launch 报 `No module named linkerbot_hand`，请先加载安装了 Hand SDK 的虚拟环境和工作区。系统提供的 ros2 脚本可能固定使用系统 Python，可用虚拟环境的解释器运行：
 

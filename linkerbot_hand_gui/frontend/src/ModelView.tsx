@@ -7,7 +7,7 @@ import { OBJLoader } from 'three/addons/loaders/OBJLoader.js';
 import URDFLoader, { type URDFRobot } from 'urdf-loader';
 import { createPad, paintPad } from './tactilePad';
 import type { Device, Region } from './types';
-import { color, finite, regionPeak } from './data';
+import { color, finite, modelJointAngle, regionPeak } from './data';
 
 function dispose(object: THREE.Object3D) {
   object.traverse(child => {
@@ -163,18 +163,8 @@ export default function ModelView({ device, regions, minimum, maximum, heat }: {
         if (pose !== previousPose && angles?.data.meta.valid && !angles.stale && [1, 2, 3, 4].includes(angles.data.meta.origin)) {
           dirty = true;
           for (const binding of current.device.model.binding || []) {
-            const raw = angles.data.raw[binding.index];
-            if (finite(binding.raw_minimum) && finite(binding.raw_maximum) && binding.raw_maximum > binding.raw_minimum) {
-              if (finite(raw)) {
-                const ratio = Math.max(0, Math.min(1, (raw - binding.raw_minimum) / (binding.raw_maximum - binding.raw_minimum)));
-                robot.setJointValue(binding.joint, binding.lower + ratio * (binding.upper - binding.lower));
-              }
-              continue;
-            }
-            const percent = angles.data.percent[binding.index];
-            if (!angles.data.percent_valid[binding.index] || !finite(percent)) continue;
-            const ratio = (100 - Math.max(0, Math.min(100, percent))) / 100;
-            robot.setJointValue(binding.joint, binding.lower + ratio * (binding.upper - binding.lower));
+            const angle = modelJointAngle(binding, angles.data);
+            if (angle !== undefined) robot.setJointValue(binding.joint, angle);
           }
         }
         previousPose = pose;
