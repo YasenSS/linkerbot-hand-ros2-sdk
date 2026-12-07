@@ -1,11 +1,19 @@
 """Device-side CAN configuration managed by the owning lifecycle node."""
 
+import logging
 from dataclasses import replace
 
-from linkerbot_hand import CommandStage, HandDevice, TransportKind, get_declared_capabilities
+from linkerbot_hand import (
+    CommandStage,
+    HandDevice,
+    TransportKind,
+    get_declared_capabilities,
+)
 
 from .transport_config import SocketCANConfiguration, VendorCANFDConfiguration
 from .transport_factory import create_hand_device
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def configure_can(device, configuration, channel, request, response, adopt):
@@ -15,12 +23,20 @@ def configure_can(device, configuration, channel, request, response, adopt):
     wire = caps.transport.kind.value
     before = device.get_can_configuration()
     current = "can_fd" if before.interface_type == 2 else "can"
-    socket = configuration.transport if isinstance(configuration.transport, SocketCANConfiguration) else None
-    recipes = {spec.kind.value: spec for spec in channel.transport_specs} if channel else {}
+    socket = (
+        configuration.transport
+        if isinstance(configuration.transport, SocketCANConfiguration)
+        else None
+    )
+    recipes = (
+        {spec.kind.value: spec for spec in channel.transport_specs} if channel else {}
+    )
     if channel and channel.provider == "socketcan":
         socket = SocketCANConfiguration(channel.name)
     vendor = isinstance(configuration.transport, VendorCANFDConfiguration)
-    response.can_switch_mode = (socket is not None or vendor or {'can', 'can_fd'} <= recipes.keys()) and caps.model in ("O6", "O30")
+    response.can_switch_mode = (
+        socket is not None or vendor or {"can", "can_fd"} <= recipes.keys()
+    ) and caps.model in ("O6", "O30")
     response.active_mode, response.mode, response.brs = wire, current, before.brs
     if request.action == "read":
         return
@@ -58,13 +74,41 @@ def configure_can(device, configuration, channel, request, response, adopt):
     alternate = None
     if mode != wire and request.action == "mode":
         kind = TransportKind(mode)
-        config = replace(configuration.device_config, hop_transport=kind, hop_brs=brs, hop_request_id=before.request_id)
+        config = replace(
+            configuration.device_config,
+            hop_transport=kind,
+            hop_brs=brs,
+            hop_request_id=before.request_id,
+        )
         if mode in recipes:
-            alternate = HandDevice(model=caps.model, side=caps.side.value, protocol="hop", config=config, transport=recipes[mode].create_transport())
+            alternate = HandDevice(
+                model=caps.model,
+                side=caps.side.value,
+                protocol="hop",
+                config=config,
+                transport=recipes[mode].create_transport(),
+            )
         elif socket or vendor:
-            alternate = create_hand_device(replace(configuration,
-                declared_capabilities=get_declared_capabilities(caps.model, side=caps.side.value, protocol="hop", transport_kind=kind),
-                transport=replace(socket, data_bitrate=None, auto_reconfigure=False, receive_own_messages=False) if socket else configuration.transport, device_config=config))
+            alternate = create_hand_device(
+                replace(
+                    configuration,
+                    declared_capabilities=get_declared_capabilities(
+                        caps.model,
+                        side=caps.side.value,
+                        protocol="hop",
+                        transport_kind=kind,
+                    ),
+                    transport=replace(
+                        socket,
+                        data_bitrate=None,
+                        auto_reconfigure=False,
+                        receive_own_messages=False,
+                    )
+                    if socket
+                    else configuration.transport,
+                    device_config=config,
+                )
+            )
     device.stop_polling()
     try:
         if request.action == "mode":
@@ -81,7 +125,10 @@ def configure_can(device, configuration, channel, request, response, adopt):
             try:
                 alternate.open()
             except Exception:
-                pass
+                _LOGGER.debug(
+                    "Target CAN mode is not available; retrying the original connection",
+                    exc_info=True,
+                )
             else:
                 verify(alternate, mode)
                 adopt(alternate, config)
@@ -97,6 +144,8 @@ def configure_can(device, configuration, channel, request, response, adopt):
         verify(device, wire)
         persist(device)
         if wire != mode:
-            response.message = "寄存器已更新，当前帧格式尚未改变，请在设备重启后重新发现"
+            response.message = (
+                "寄存器已更新，当前帧格式尚未改变，请在设备重启后重新发现"
+            )
     finally:
         device.start_polling(configuration.polling_plan)

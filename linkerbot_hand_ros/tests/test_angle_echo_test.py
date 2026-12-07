@@ -2,6 +2,7 @@ import threading
 import time
 from types import SimpleNamespace
 
+import linkerbot_hand_ros.angle_echo_test as angle_echo_module
 import pytest
 from linkerbot_hand import (
     CommandStage,
@@ -97,6 +98,33 @@ def test_echo_uses_latest_pose_and_preserves_polling():
     time.sleep(0.01)
     assert len(device.sent) == count
     assert worker.status()["angle_echo_test.running"] == "false"
+
+
+@pytest.mark.parametrize("angles_hz", [100, 1000])
+def test_echo_producer_period_follows_angles_hz(monkeypatch, angles_hz):
+    device = Device()
+    worker = AngleEchoTest()
+    config = configuration()
+    config.polling_plan = PollingPlan(angles_hz=angles_hz)
+    config.device_config = DeviceConfig(command_rate_hz=250)
+    now = 1.0
+    waits = []
+
+    def wait(timeout):
+        nonlocal now
+        waits.append(timeout)
+        now += timeout
+
+    monkeypatch.setattr(
+        angle_echo_module, "time", SimpleNamespace(monotonic=lambda: now)
+    )
+    worker._deadline = now + worker.LEASE_S
+    worker._stop = SimpleNamespace(is_set=lambda: len(device.sent) >= 3, wait=wait)
+    worker._run(device, config, device.generation)
+
+    assert len(device.sent) == 3
+    assert waits == pytest.approx([1 / angles_hz] * 2)
+    assert not worker.status()["angle_echo_test.error"]
 
 
 @pytest.mark.parametrize(

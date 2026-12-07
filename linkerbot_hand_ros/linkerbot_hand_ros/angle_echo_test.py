@@ -143,7 +143,7 @@ class AngleEchoTest:
 
     def _run(self, device, configuration, generation):
         plan = configuration.polling_plan
-        period = 1 / min(plan.angles_hz, configuration.device_config.command_rate_hz)
+        period = 1 / plan.angles_hz
         sequence = None
         try:
             while not self._stop.is_set():
