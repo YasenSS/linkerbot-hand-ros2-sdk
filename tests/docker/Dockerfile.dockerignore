@@ -9,3 +9,5 @@
 !tests/docker/
 !tests/docker/Dockerfile
 !tests/docker/verify.sh
+!requirements/
+!requirements/ci-test.txt
