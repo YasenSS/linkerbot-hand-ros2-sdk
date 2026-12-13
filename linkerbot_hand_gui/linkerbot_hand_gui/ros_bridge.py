@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import math
@@ -18,9 +19,14 @@ from linkerbot_hand_ros.client import HandCommandClient
 from linkerbot_hand_ros.qos import METADATA_QOS, STATE_QOS
 from rcl_interfaces.srv import GetParameters, ListParameters, SetParametersAtomically
 from rclpy.clock import Clock, ClockType
-from rclpy.executors import ExternalShutdownException, SingleThreadedExecutor
+from rclpy.executors import (
+    ExternalShutdownException,
+    SingleThreadedExecutor,
+    await_or_execute,
+)
 from rclpy.node import Node
 from rclpy.parameter import Parameter
+from rclpy.subscription import Subscription
 
 from linkerbot_hand_gui.store import MAX_DEVICES, StateStore
 from linkerbot_hand_msgs.msg import (
@@ -847,13 +853,43 @@ class RosBridge(Node):
         self.destroy_node()
 
 
+class _HumbleMessageInfoExecutor(SingleThreadedExecutor):
+    """Retain DDS metadata discarded by Humble's subscription dispatch.
+
+    Only the Web gateway needs two-argument callbacks on Humble. Keep the
+    message and its actual publication timestamp together while dispatching;
+    the reconnect guard must never substitute reception time for DDS time.
+    Jazzy uses its native message-info support instead of this adapter.
+    """
+
+    def _take_subscription(self, sub):
+        with sub.handle:
+            return sub.handle.take_message(sub.msg_type, sub.raw)
+
+    async def _execute_subscription(self, sub, taken):
+        if taken is None:
+            return
+        message, message_info = taken
+        try:
+            inspect.signature(sub.callback).bind(message, message_info)
+        except TypeError:
+            await await_or_execute(sub.callback, message)
+        else:
+            await await_or_execute(sub.callback, message, message_info)
+
+
 class RosRuntime:
     """Own a single background executor and deterministically release its node."""
 
     def __init__(self, store, context):
         store.runtime_state(backend="ros2", state="running")
         self.node = RosBridge(store, context=context)
-        self.executor = SingleThreadedExecutor(context=context)
+        executor_type = (
+            SingleThreadedExecutor
+            if hasattr(Subscription, "CallbackType")
+            else _HumbleMessageInfoExecutor
+        )
+        self.executor = executor_type(context=context)
         self.executor.add_node(self.node)
         self.error: BaseException | None = None
         self.thread = threading.Thread(target=self._spin, name="hand-web-ros")
