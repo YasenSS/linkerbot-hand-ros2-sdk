@@ -8,9 +8,9 @@ from linkerbot_hand import (
     TelemetrySemantic,
     UnsupportedOperationError,
     ValidationError,
-    get_declared_capabilities,
 )
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand_ros.driver_config import (
     read_driver_configuration,
     validate_polling_plan,

@@ -141,28 +141,26 @@ class ModelCatalog:
             raise FileNotFoundError(name)
         return path
 
-    def describe(self, capabilities: dict | None) -> dict:
-        if not capabilities:
+    def describe(
+        self, description: dict | None, device_info: dict | None = None
+    ) -> dict:
+        if not description:
             return {"available": False, "reason": "等待设备型号与侧别"}
-        identity = capabilities["identity"]
+        identity = description
         model = identity["model"].lower()
         # L30 configured side is not_applicable; only reported evidence can
         # choose the left/right model. Never infer it from a node ID.
-        side = (
-            identity.get("reported_side")
-            if identity.get("has_reported_side")
-            else identity.get("side")
-        )
+        side = (device_info or {}).get("reported_side") or identity.get("side")
         key = (
             model,
             side,
-            tuple(j["name"] for j in capabilities["joints"]),
+            tuple(j["name"] for j in description["joints"]),
             tuple(
                 (
                     j.get("raw_angle_range", {}).get("minimum"),
                     j.get("raw_angle_range", {}).get("maximum"),
                 )
-                for j in capabilities["joints"]
+                for j in description["joints"]
             )
             if model in ("l30", "o30")
             else (),
@@ -177,7 +175,7 @@ class ModelCatalog:
                 "reason": self.error or "未安装该型号或侧别的模型",
             }
         try:
-            return self._describe_installed(capabilities, relative, key, model, side)
+            return self._describe_installed(description, relative, key, model, side)
         except (
             OSError,
             ValueError,
@@ -188,7 +186,7 @@ class ModelCatalog:
         ) as error:
             return {"available": False, "reason": f"模型配置不兼容: {error}"}
 
-    def _describe_installed(self, capabilities, relative, key, model, side):
+    def _describe_installed(self, device_description, relative, key, model, side):
         urdf = self.file(relative)
         root = ET.parse(urdf).getroot()
         prefix = "l" if side == "left" else "r"
@@ -209,7 +207,7 @@ class ModelCatalog:
             "pose_note": "关节映射尚未核对；模型保持初始姿态",
             "tactile_note": "点阵按指腹中央矩形近似定位，第 0 行朝指尖；标量按末节着色",
         }
-        names = tuple(j["name"] for j in capabilities["joints"])
+        names = tuple(j["name"] for j in device_description["joints"])
         l30 = model == "l30" and names == tuple(_L30_JOINTS)
         o30 = (
             model == "o30"
@@ -262,7 +260,7 @@ class ModelCatalog:
                     "upper": upper,
                 }
                 if l30 or o30:
-                    raw = capabilities["joints"][index]["raw_angle_range"]
+                    raw = device_description["joints"][index]["raw_angle_range"]
                     if not (
                         math.isfinite(raw["minimum"])
                         and math.isfinite(raw["maximum"])

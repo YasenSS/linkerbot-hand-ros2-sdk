@@ -4,7 +4,7 @@ import { finite, format, jointLabel } from './data';
 import { channelColor, linePath, palette, toPercent, selectedJoints, actualRates } from './trends';
 
 export function AngleChart({ device, percent = false, finger = 'all' }: { device: Device; percent?: boolean; finger?:string }) {
-  const channels = selectedJoints(device.capabilities?.joints || [],finger);
+  const channels = selectedJoints(device.description?.joints || [],finger);
   const joints=channels.map(c=>c.joint);
   const samples = device.history;
   const stamp = (s: Device['history'][number]) => s.meta.collected_at.sec+s.meta.collected_at.nanosec/1e9;
@@ -25,7 +25,7 @@ export function TactileChart({ device, selected, finger }: {device:Device;select
   const values=points.map(p=>p.value).filter(finite), lower=Math.min(0,...values), upper=Math.max(1,...values);
   const matrix=selected.endsWith(':matrix') || traces.some(t=>t.matrix);
   const units=[...new Set(traces.map(t=>t.unit))];
-  return <section className="surface chart tactile-chart"><div className="surface-header"><h2>{matrix ? '点阵峰值原始值' : selected.toLowerCase() === 'tactile_sensors:xyz' && traces.some(t => t.vectorMagnitude) ? '每指最大三轴模长' : `触觉 ${selected.split(':')[1] || ''}`} · 最近 10 秒</h2><span className="muted">{units.join(' / ') || 'raw'}</span></div>
+  return <section className="surface chart tactile-chart"><div className="surface-header"><h2>{matrix ? '点阵峰值原始值' : traces.some(t => t.vectorMagnitude) ? '每指最大三轴模长' : `触觉 ${selected.split(':')[1] || ''}`} · 最近 10 秒</h2><span className="muted">{units.join(' / ') || 'raw'}</span></div>
     <svg viewBox="0 0 700 180" role="img" aria-label="最近十秒触觉曲线"><text x="3" y="25">{format(upper)}</text><text x="3" y="150">{format(lower)}</text><line x1="40" y1="150" x2="680" y2="150" stroke="#dce5e5"/>{traces.map((trace,index)=><path key={trace.key} d={linePath(trace.points.filter(p=>p.at>=now-10),now-10,now,lower,upper)} stroke={palette[index%palette.length]} fill="none" strokeWidth="2" />)}<text x="40" y="174">−10 s</text><text x="650" y="174">现在</text></svg>
     <div className="chart-legend">{traces.map((trace,index)=><span key={trace.key}><i style={{background:palette[index%palette.length]}}/>{trace.label}</span>)}</div>
     <p className="chart-caption">点阵取每指最大有效值，标量保持原值 · 页面观察历史，非总线全量记录 · 缺失或停止查询显示断点</p>
@@ -38,26 +38,27 @@ export function Diagnostics({device}:{device:Device}) {
   const metric=(name:string)=>transport[name] ?? values[`transport_${name}`];
   const channels=(values.channels || Object.keys(values).filter(k=>/^channel_.+_requested_hz$/.test(k)).map(k=>{
     const name=k.slice(8,-13), prefix=`channel_${name}_`;
-    return {channel:name,requested_hz:Number(values[prefix+'requested_hz']),achieved_hz:Number(values[prefix+'achieved_hz']),timeouts:Number(values[prefix+'timeouts']),missed_deadlines:Number(values[prefix+'missed_deadlines'])};
-  })) as {channel:string;requested_hz:number;achieved_hz:number;timeouts:number;missed_deadlines:number}[];
+    return {channel:name,requested_hz:Number(values[prefix+'requested_hz']),achieved_hz:Number(values[prefix+'achieved_hz']),timeouts:Number(values[prefix+'timeouts']),missed_deadlines:Number(values[prefix+'missed_deadlines']),paused:String(values[prefix+'paused']).toLowerCase()==='true'};
+  })) as {channel:string;requested_hz:number;achieved_hz:number;timeouts:number;missed_deadlines:number;paused?:boolean}[];
   return <section className="surface info-panel"><h2>通信诊断</h2><p className="muted">{d?.source ? `${d.source} · 更新于 ${format(d.age_s)} 秒前` : '等待后端诊断'} {d?.age_s && d.age_s>3 ? ' · 数据已过期' : ''}</p>
     <dl>{[['发送帧',metric('tx_frames')],['接收帧',metric('rx_frames')],['发送字节',metric('tx_bytes')],['接收字节',metric('rx_bytes')],['传输路径丢弃帧',metric('dropped_frames')],['总线错误',metric('bus_errors')],['路由未命中',metric('route_misses')],['连续错误',values.consecutive_errors],['最近错误',typeof values.recent_error==='object' ? JSON.stringify(values.recent_error) : values.recent_error_message ?? values.recent_error]].map(([label,value])=><div className="diagnostic-metric" key={String(label)}><dt>{String(label)}</dt><dd>{value===undefined || value===null || value==='none' ? '未提供' : String(value)}</dd></div>)}</dl>
-    {channels.length>0 && <div className="diagnostic-channels">{channels.map(c=><p key={c.channel}>{c.channel}：请求 {format(c.requested_hz)} Hz / 完成 {format(c.achieved_hz)} Hz · 超时 {c.timeouts} · 错过调度 {c.missed_deadlines}</p>)}</div>}
-    <details><summary>完整诊断数据</summary><pre>{JSON.stringify(values,null,2)}</pre></details><p className="footnote">累计计数来自后端；共享传输可能包含同通道其他设备，丢弃计数不等于总线丢帧率。未提供的指标不填零。</p>
+    {channels.length>0 && <div className="diagnostic-channels">{channels.map(c=><p key={c.channel}>{c.channel}：请求 {format(c.requested_hz)} Hz / 完成 {format(c.achieved_hz)} Hz · 超时 {c.timeouts} · 错过调度 {c.missed_deadlines}{c.paused ? ' · 已暂停：主动读取或重新应用查询频率后重试' : ''}</p>)}</div>}
+    {device.faults?.message && <div className="diagnostic-channels"><h3>设备故障</h3><p>{device.faults.message}{(device.faults.age_s ?? 0)>3 ? ' · 诊断已过期' : ''}</p><dl>{Object.entries(device.faults.values || {}).filter(([key])=>!['sequence','collected_at.sec','collected_at.nanosec'].includes(key)).map(([key,value])=><div key={key}><dt>{jointLabel(key)}</dt><dd>{value}</dd></div>)}</dl></div>}
+    <details><summary>当前诊断数据</summary><pre>{JSON.stringify(values,null,2)}</pre></details><p className="footnote">完整调试计数按需设置驱动参数 diagnostics_verbose=true。累计计数来自后端；共享传输可能包含同通道其他设备，丢弃计数不等于总线丢帧率。未提供的指标不填零。</p>
   </section>;
 }
 
 export function ModelManager({device,notify}:{device:Device;notify:(text:string)=>void}) {
   const [info,setInfo]=useState<{directory:string;choices:{model:string;bytes:number}[];installation:{state:string;model?:string;downloaded:number;total:number;error:string}}|null>(null);
   const [busy,setBusy]=useState(false),[error,setError]=useState('');
-  const model=device.capabilities?.identity.model.toLowerCase() || '';
+  const model=device.description?.model.toLowerCase() || '';
   useEffect(()=>{const controller=new AbortController();let alive=true;let timer:ReturnType<typeof setTimeout>;
     const read=async()=>{try{const r=await fetch('/api/models',{signal:controller.signal});if(!r.ok)throw new Error('读取模型目录失败');const value=await r.json();if(alive){setInfo(value);timer=setTimeout(read,['queued','downloading','validating'].includes(value.installation.state)?500:2500);}}catch(e){if(alive){setError(String(e));timer=setTimeout(read,3000);}}};void read();return()=>{alive=false;controller.abort();clearTimeout(timer)};
   },[]);
   const choice=info?.choices.find(c=>c.model===model), status=info?.installation;
   const active=busy || !!status&&['queued','downloading','validating'].includes(status.state);
   const install=async()=>{setBusy(true);setError('');try{const r=await fetch('/api/models/install',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({model})});if(!r.ok)throw new Error(await r.text());notify('开始下载模型，完成后自动加载');}catch(e){setError(String(e))}finally{setBusy(false)}};
-  return <section className="surface model-help"><strong>{device.capabilities?.identity.model} 模型资源</strong><p>{choice ? `完整左右手及依赖 · ${(choice.bytes/1048576).toFixed(1)} MB` : '该型号暂未提供可下载模型'}</p><button className="button" disabled={!choice||active} onClick={()=>void install()}>{active ? '正在安装…' : device.model.available ? '重新下载安装' : '下载安装模型'}</button>{status&&<p role="status">{status.model?.toUpperCase()} {status.state==='complete'?'安装完成':status.state==='failed'?'下载失败':active?`下载 ${format(status.downloaded/1048576)} / ${format(status.total/1048576)} MB`:''}</p>}{(error||status?.error)&&<p className="error">{error||status?.error}，可重新点击下载。</p>}<p className="muted">保存到上位机电脑：{info?.directory || '读取中…'}。下载期间控制和查询可继续使用。</p></section>;
+  return <section className="surface model-help"><strong>{device.description?.model} 模型资源</strong><p>{choice ? `完整左右手及依赖 · ${(choice.bytes/1048576).toFixed(1)} MB` : '该型号暂未提供可下载模型'}</p><button className="button" disabled={!choice||active} onClick={()=>void install()}>{active ? '正在安装…' : device.model.available ? '重新下载安装' : '下载安装模型'}</button>{status&&<p role="status">{status.model?.toUpperCase()} {status.state==='complete'?'安装完成':status.state==='failed'?'下载失败':active?`下载 ${format(status.downloaded/1048576)} / ${format(status.total/1048576)} MB`:''}</p>}{(error||status?.error)&&<p className="error">{error||status?.error}，可重新点击下载。</p>}<p className="muted">保存到上位机电脑：{info?.directory || '读取中…'}。下载期间控制和查询可继续使用。</p></section>;
 }
 
 export function FrequencySettings({device,connected,send,notify}:{device:Device;connected:boolean;send:(d:Device,a:string,f?:Record<string,unknown>)=>Promise<{ok:boolean;error?:string}>;notify:(s:string)=>void}) {
@@ -83,7 +84,7 @@ export function FrequencySettings({device,connected,send,notify}:{device:Device;
     return ()=>{active=false;clearInterval(timer)};
   },[testing,connected]);
   const echo=Boolean(device.connection.angle_echo_test);
-  const supported=device.capabilities?.commands.some(c=>c.semantic==='angles'&&c.returns_current_state);
+  const supported=device.description?.angle_command_feedback;
   const toggleEcho=async(enabled:boolean)=>{
     setBusy(true);if(!enabled)setTesting(false);
     try{

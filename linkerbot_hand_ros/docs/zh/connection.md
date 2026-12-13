@@ -25,7 +25,7 @@ sudo ip link set can0 up
 ip -details -statistics link show can0
 ```
 
-O20/L30 要求 capability 声明的数据速率。O30 使用 BRS off；capability 未约束数据段速率且
+O20/L30 要求 设备协议支持的数据速率。O30 使用 BRS off；capability 未约束数据段速率且
 JSON 未指定时，ROS 采用当前链路值，读取不到时回落到 5 Mbit/s。接口仍须启用 FD 并使用正确仲裁速率。
 
 ## 厂商适配器

@@ -15,22 +15,21 @@ from linkerbot_hand import (
     CommandStage,
     DataOrigin,
     ErrorCode,
-    LimitCompensationSample,
-    SampleMeta,
     TelemetrySemantic,
     TimeoutError,
     UnsupportedFirmwareError,
 )
+from linkerbot_hand.api._readings import SampleMeta
+from linkerbot_hand.api._readings import _RawVectorSample as LimitCompensationSample
 from linkerbot_hand.runtime.command_scheduler import CommandIngress
-from linkerbot_hand_ros.client import HandCommandClient
 from linkerbot_hand_ros.node import LinkerbotHandNode
-from linkerbot_hand_ros.qos import STATE_QOS
+from linkerbot_hand_ros.qos import STATUS_QOS
 from rclpy.executors import MultiThreadedExecutor
 from rclpy.lifecycle import TransitionCallbackReturn
 from rclpy.node import Node
 from rclpy.parameter import Parameter
 
-from linkerbot_hand_msgs.msg import HandRawCommand, HandTelemetry
+from linkerbot_hand_msgs.msg import HandCommandStatusBatch
 from linkerbot_hand_msgs.srv import GetRawValues, SetRawValues
 
 
@@ -54,16 +53,8 @@ def activate(node):
 def limit_sample(*, sequence=7, origin=DataOrigin.DEVICE_RESPONSE):
     return LimitCompensationSample(
         raw=(0, 1, 2, 3, 4, 255),
-        meta=SampleMeta(
-            sequence=sequence,
-            collected_at=time.monotonic(),
-            age_s=0.0,
-            valid=True,
-            stale=False,
-            connection_generation=1,
-            origin=origin,
-            within_declared_range=True,
-        ),
+        meta=SampleMeta(sequence, round(time.monotonic() * 1e9), 1, origin),
+        sample_name="LimitCompensationSample",
     )
 
 
@@ -95,11 +86,11 @@ def test_limit_interfaces_follow_model_capability_and_lifecycle(rig, model, side
     assert (
         TelemetrySemantic.LIMIT_COMPENSATIONS
         in node._interfaces.snapshot._telemetry_publishers
-    ) == declared
+    ) is False
     assert builder.runtime_factories[-1].calls == 0
     assert node.trigger_activate() == TransitionCallbackReturn.SUCCESS
     subscriptions = {sub.topic_name for sub in node._interfaces.commands._subscriptions}
-    assert ("/linkerbot_hand/command/limit_compensations" in subscriptions) == declared
+    assert "/linkerbot_hand/command/limit_compensations" not in subscriptions
     assert node.trigger_deactivate() == TransitionCallbackReturn.SUCCESS
     assert not node._interfaces.commands._subscriptions
     if declared:
@@ -123,7 +114,7 @@ def test_limit_interfaces_follow_model_capability_and_lifecycle(rig, model, side
     assert node.trigger_cleanup() == TransitionCallbackReturn.SUCCESS
 
 
-def test_limit_topic_preserves_raw_values_and_ack_status(rig, monkeypatch):
+def test_limit_service_preserves_raw_values_and_ack_status(rig, monkeypatch):
     node, builder = rig
     activate(node)
     commands = node._interfaces.commands
@@ -132,18 +123,21 @@ def test_limit_topic_preserves_raw_values_and_ack_status(rig, monkeypatch):
         patch.setattr(
             commands, "_status_publisher", SimpleNamespace(publish=messages.append)
         )
-        commands._handle_raw(
-            CommandSemantic.LIMIT_COMPENSATIONS,
-            HandRawCommand(
-                client_id=17, user_sequence=42, raw=[0.0, 1.0, 2.0, 3.0, 4.0, 255.0]
+        response = node._interfaces.management._set_raw_values(
+            "limit_compensations",
+            SetRawValues.Request(
+                user_sequence=42, raw=[0.0, 1.0, 2.0, 3.0, 4.0, 255.0]
             ),
+            SetRawValues.Response(),
         )
         commands.publish_updates()
+    assert response.accepted and response.command_id > 0
     assert builder.latest_runtime.submissions == [
         (CommandSemantic.LIMIT_COMPENSATIONS, (0, 1, 2, 3, 4, 255))
     ]
     status = messages[-1].statuses[-1]
-    assert (status.client_id, status.user_sequence) == (17, 42)
+    assert status.command_id == response.command_id
+    assert (status.client_id, status.user_sequence) == (0, 42)
     assert status.family == "limit_compensation"
     assert status.ack_support == status.ACK_SUPPORTED
     assert status.stage == status.STAGE_ACKNOWLEDGED
@@ -200,7 +194,11 @@ def test_limit_read_runs_on_worker_and_preserves_metadata(rig, monkeypatch):
     node, builder = rig
     activate(node)
     runtime = builder.latest_runtime
-    runtime.snapshot = replace(runtime.snapshot, limit_compensations=limit_sample())
+    runtime.snapshot = replace(
+        runtime.snapshot,
+        snapshot_sequence=runtime.snapshot.snapshot_sequence + 1,
+        limit_compensations=limit_sample(),
+    )
     threads = []
     read = runtime.read
 
@@ -218,16 +216,15 @@ def test_limit_read_runs_on_worker_and_preserves_metadata(rig, monkeypatch):
     )
     assert response.success
     assert threads == ["linkerbot_hand-admin"]
-    assert list(response.state.raw) == [0, 1, 2, 3, 4, 255]
-    assert response.state.semantic == "limit_compensations"
-    assert list(response.state.channel_names) == list(runtime.capabilities.joint_names)
-    assert response.state.raw_unit == "count"
-    assert response.state.unit_confidence == "unknown"
-    assert response.state.raw_scale_note
-    assert not response.state.device_measured and response.state.device_queried
-    assert response.state.meta.sequence == 7
-    assert response.state.meta.valid and not response.state.meta.stale
-    assert response.state.meta.connection_generation == 1
+    assert list(response.raw) == [0, 1, 2, 3, 4, 255]
+    capability = runtime.capabilities.telemetry_channel(
+        TelemetrySemantic.LIMIT_COMPENSATIONS
+    )
+    assert capability.channels == runtime.capabilities.joint_names
+    assert (
+        capability.raw_unit == "count" and capability.unit_confidence.value == "unknown"
+    )
+    assert not capability.device_measured and capability.device_queried
 
 
 @pytest.mark.parametrize(
@@ -249,7 +246,7 @@ def test_limit_read_keeps_sdk_error_codes(rig, monkeypatch, error):
     )
     assert not response.success
     assert response.error_code == error.code.value
-    assert not response.state.meta.valid
+    assert list(response.raw) == []
 
 
 @pytest.mark.parametrize("timeout", (0.0, -1.0, float("nan"), 1.9))
@@ -268,7 +265,7 @@ def test_limit_read_rejects_invalid_timeout_before_io(rig, timeout):
 @pytest.mark.parametrize(
     "origin", (DataOrigin.DEVICE_RESPONSE, DataOrigin.DEVICE_CONFIG_RESPONSE)
 )
-def test_limit_state_uses_cached_sample_and_suppresses_duplicates(
+def test_limit_configuration_cache_is_not_published_as_live_state(
     rig, monkeypatch, origin
 ):
     node, builder = rig
@@ -283,39 +280,44 @@ def test_limit_state_uses_cached_sample_and_suppresses_duplicates(
             SimpleNamespace(publish=messages.append),
         )
         snapshot = replace(
-            runtime.snapshot, limit_compensations=limit_sample(origin=origin)
+            runtime.snapshot,
+            snapshot_sequence=runtime.snapshot.snapshot_sequence + 1,
+            limit_compensations=limit_sample(origin=origin),
         )
         for _ in range(2):
             publisher.publish_snapshot(
-                snapshot,
+                node._require_device()._project_snapshot(snapshot),
                 ros_now_ns=node.get_clock().now().nanoseconds,
                 angle_feedback_policy=AngleFeedbackPolicy.QUERY_ONLY,
             )
-    assert len(messages) == 1
-    assert list(messages[0].raw) == [0, 1, 2, 3, 4, 255]
-    assert messages[0].raw_unit == "count"
+    assert not messages
+    assert (
+        runtime.capabilities.telemetry_channel(
+            TelemetrySemantic.LIMIT_COMPENSATIONS
+        ).raw_unit
+        == "count"
+    )
     assert runtime.read_count == 0
 
 
-def test_limit_public_client_services_and_state_over_ros(rig, shutdown_ros_executor):
+def test_limit_services_and_command_status_over_ros(rig, shutdown_ros_executor):
     driver, builder = rig
     node = Node("limit_compensation_consumer")
     executor = MultiThreadedExecutor(num_threads=4)
     executor.add_node(driver)
     executor.add_node(node)
-    client = HandCommandClient(node)
     get_client = node.create_client(
         GetRawValues, "/linkerbot_hand/get_limit_compensations"
     )
     set_client = node.create_client(
         SetRawValues, "/linkerbot_hand/set_limit_compensations"
     )
-    states = []
+    statuses = []
     node.create_subscription(
-        HandTelemetry,
-        "/linkerbot_hand/state/limit_compensations",
-        states.append,
-        STATE_QOS,
+        HandCommandStatusBatch,
+        "/linkerbot_hand/command/status",
+        lambda batch: statuses.extend(batch.statuses),
+        STATUS_QOS,
     )
 
     def spin_until(condition):
@@ -328,34 +330,39 @@ def test_limit_public_client_services_and_state_over_ros(rig, shutdown_ros_execu
         activate(driver)
         spin_until(
             lambda: (
-                client.is_ready("limit_compensations")
-                and get_client.service_is_ready()
+                get_client.service_is_ready()
                 and set_client.service_is_ready()
+                and driver._interfaces.commands._status_publisher.get_subscription_count()
+                > 0
             )
         )
-        publication = client.set_limit_compensations([0, 1, 2, 3, 4, 255])
-        status = client.wait_for_terminal_status_async(publication.user_sequence, 4.0)
-        spin_until(status.done)
-        assert status.result().stage == status.result().STAGE_ACKNOWLEDGED
+        written = set_client.call_async(
+            SetRawValues.Request(user_sequence=12, raw=[0.0, 1.0, 2.0, 3.0, 4.0, 255.0])
+        )
+        spin_until(written.done)
+        response = written.result()
+        assert response.accepted and response.command_id > 0
+        spin_until(lambda: any(s.command_id == response.command_id for s in statuses))
+        status = next(s for s in statuses if s.command_id == response.command_id)
+        assert status.client_id == 0 and status.user_sequence == 12
+        assert status.stage == status.STAGE_ACKNOWLEDGED
         assert builder.latest_runtime.submissions[-1] == (
             CommandSemantic.LIMIT_COMPENSATIONS,
             (0, 1, 2, 3, 4, 255),
         )
-        written = set_client.call_async(
-            SetRawValues.Request(user_sequence=12, raw=[1.0] * 6)
-        )
-        spin_until(written.done)
-        assert written.result().accepted and written.result().command_id > 0
         runtime = builder.latest_runtime
-        runtime.snapshot = replace(runtime.snapshot, limit_compensations=limit_sample())
+        runtime.snapshot = replace(
+            runtime.snapshot,
+            snapshot_sequence=runtime.snapshot.snapshot_sequence + 1,
+            limit_compensations=limit_sample(),
+        )
         received = get_client.call_async(GetRawValues.Request(timeout_s=0.2))
         spin_until(received.done)
         assert received.result().success
-        assert list(received.result().state.raw) == [0, 1, 2, 3, 4, 255]
-        spin_until(
-            lambda: any(
-                message.meta.valid and message.meta.sequence == 7 for message in states
-            )
+        assert list(received.result().raw) == [0, 1, 2, 3, 4, 255]
+        assert (
+            TelemetrySemantic.LIMIT_COMPENSATIONS
+            not in driver._interfaces.snapshot._telemetry_publishers
         )
         assert driver.trigger_deactivate() == TransitionCallbackReturn.SUCCESS
         rejected = get_client.call_async(GetRawValues.Request(timeout_s=0.2))
@@ -363,5 +370,44 @@ def test_limit_public_client_services_and_state_over_ros(rig, shutdown_ros_execu
         assert rejected.result().error_code == ErrorCode.DEVICE_NOT_READY.value
     finally:
         shutdown_ros_executor(executor)
-        client.destroy()
         node.destroy_node()
+
+
+def test_service_uses_actual_generation_and_rejects_a_reconnect_during_read(
+    rig, monkeypatch
+):
+    node, builder = rig
+    activate(node)
+    runtime = builder.latest_runtime
+    sample = limit_sample()
+    runtime.snapshot = replace(
+        runtime.snapshot,
+        connection_generation=2,
+        limit_compensations=replace(
+            sample, meta=replace(sample.meta, connection_generation=2)
+        ),
+        snapshot_sequence=runtime.snapshot.snapshot_sequence + 1,
+    )
+    runtime.health = replace(runtime.health, connection_generation=2)
+    response = node._interfaces.management._get_raw_values(
+        TelemetrySemantic.LIMIT_COMPENSATIONS,
+        GetRawValues.Request(timeout_s=0.2),
+        GetRawValues.Response(),
+    )
+    assert response.success and list(response.raw) == list(sample.raw)
+    original = runtime.read
+
+    def reconnect(semantic, timeout):
+        result = original(semantic, timeout)
+        runtime.health = replace(runtime.health, connection_generation=3)
+        return result
+
+    monkeypatch.setattr(runtime, "read", reconnect)
+    response = node._interfaces.management._get_raw_values(
+        TelemetrySemantic.LIMIT_COMPENSATIONS,
+        GetRawValues.Request(timeout_s=0.2),
+        GetRawValues.Response(),
+    )
+    assert (
+        not response.success and response.error_code == ErrorCode.DEVICE_NOT_READY.value
+    )

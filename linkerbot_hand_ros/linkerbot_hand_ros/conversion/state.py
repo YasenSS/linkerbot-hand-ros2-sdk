@@ -1,521 +1,139 @@
-"""Convert immutable SDK state samples into explicit ROS state messages."""
+"""Minimal raw state projections, with one output per tactile quantity."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
 from math import prod
+
+# Conversion only needs the raw/meta protocol, not a second registry of SDK types.
+from typing import Protocol
 
 from linkerbot_hand import (
     AngleSample,
-    ConfiguredAccelerationSample,
-    ConfiguredSpeedSample,
-    CurrentLimitSample,
-    CurrentSample,
-    DeviceCapabilities,
-    FaultSample,
     ForceFieldSample,
-    ForceSample,
-    LimitCompensationSample,
-    MeasuredSpeedSample,
-    MotionTimeSample,
-    NormalForceResultantSample,
-    PositionKdSample,
-    PositionKpSample,
     SampleMeta,
-    SampleProjection,
-    StallDetectionTimeSample,
-    StallHoldCurrentSample,
-    StallThresholdSample,
-    TelemetryCapability,
-    TelemetrySemantic,
-    TemperatureSample,
-    TorqueKdSample,
-    TorqueLimitSample,
-    TorqueSample,
-    UnsupportedOperationError,
     ValidationError,
-    VoltageSample,
 )
+from linkerbot_hand.capabilities.types import DeviceCapabilities, TelemetryCapability
+from std_msgs.msg import Header
 
 from linkerbot_hand_msgs import msg as ros_messages
 
-from .time import sample_metadata_to_message, update_sample_metadata_message
 
-RawVectorSample = (
-    MeasuredSpeedSample
-    | ConfiguredSpeedSample
-    | ConfiguredAccelerationSample
-    | CurrentSample
-    | CurrentLimitSample
-    | TorqueLimitSample
-    | TorqueSample
-    | TemperatureSample
-    | FaultSample
-    | VoltageSample
-    | MotionTimeSample
-    | StallDetectionTimeSample
-    | StallThresholdSample
-    | StallHoldCurrentSample
-    | LimitCompensationSample
-    | PositionKpSample
-    | PositionKdSample
-    | TorqueKdSample
-)
-
-
-@dataclass(frozen=True, slots=True)
-class ForceMessages:
-    """Scalar, matrix, and descriptor projections from one force transaction."""
-
-    telemetry: ros_messages.HandTelemetry | None
-    tactile: ros_messages.HandTactileState | None
-    tactile_sensors: ros_messages.HandTactileSensorState | None = None
-    force_resultant: ros_messages.HandNormalForceResultant | None = None
+class RawVectorSample(Protocol):
+    raw: tuple[int | float, ...]
+    meta: SampleMeta
+    unit: str | None
 
 
 def angle_sample_to_message(
     sample: AngleSample,
     capabilities: DeviceCapabilities,
     *,
-    ros_now_ns: int,
-) -> ros_messages.HandJointState:
-    """Preserve raw, percent, and physical angle representations separately."""
+    connection_generation: int = 0,
+    ros_now_ns: int | None = None,
+):
+    message = make_angle_message(capabilities)
+    update_angle_message(
+        message, sample, capabilities, connection_generation=connection_generation
+    )
+    return message
 
-    if not isinstance(sample, AngleSample):
-        raise ValidationError("sample must be AngleSample")
-    if not isinstance(capabilities, DeviceCapabilities):
-        raise ValidationError("capabilities must be DeviceCapabilities")
-    if len(sample.raw) != len(capabilities.joints):
-        raise ValidationError("angle sample shape does not match capabilities")
+
+def make_angle_message(capabilities: DeviceCapabilities):
     return ros_messages.HandJointState(
-        joint_names=list(capabilities.joint_names),
-        raw=[float(value) for value in sample.raw],
-        percent=[0.0 if value is None else value for value in sample.percent],
-        percent_valid=[value is not None for value in sample.percent],
-        physical_rad=[0.0 if value is None else value for value in sample.physical_rad],
-        physical_rad_valid=[value is not None for value in sample.physical_rad],
-        meta=sample_metadata_to_message(sample.meta, ros_now_ns=ros_now_ns),
+        raw=[0.0] * len(capabilities.joints),
     )
 
 
 def update_angle_message(
-    message: ros_messages.HandJointState,
+    message,
     sample: AngleSample,
     capabilities: DeviceCapabilities,
     *,
-    ros_now_ns: int,
-) -> None:
-    """Update a capability-shaped angle message for the high-rate publish path."""
-
-    if not isinstance(message, ros_messages.HandJointState):
-        raise ValidationError("message must be HandJointState")
-    if not isinstance(sample, AngleSample):
-        raise ValidationError("sample must be AngleSample")
-    if not isinstance(capabilities, DeviceCapabilities):
-        raise ValidationError("capabilities must be DeviceCapabilities")
-    joint_count = len(capabilities.joints)
-    if len(sample.raw) != joint_count or len(message.raw) != joint_count:
-        raise ValidationError("angle sample shape does not match reusable message")
-    raw_values, percent_values = message.raw, message.percent
-    physical_values = message.physical_rad
-    percent_valid, physical_valid = message.percent_valid, message.physical_rad_valid
-    sample_raw, sample_percent = sample.raw, sample.percent
-    sample_physical = sample.physical_rad
-    for index in range(joint_count):
-        percent = sample_percent[index]
-        physical_rad = sample_physical[index]
-        raw_values[index] = float(sample_raw[index])
-        percent_values[index] = 0.0 if percent is None else percent
-        percent_valid[index] = percent is not None
-        physical_values[index] = 0.0 if physical_rad is None else physical_rad
-        physical_valid[index] = physical_rad is not None
-    update_sample_metadata_message(
-        message.meta,
-        sample.meta,
-        ros_now_ns=ros_now_ns,
-    )
+    connection_generation: int = 0,
+    ros_now_ns: int | None = None,
+):
+    if len(sample.raw) != len(capabilities.joints) or len(message.raw) != len(
+        sample.raw
+    ):
+        raise ValidationError("angle sample shape does not match capabilities")
+    for index, value in enumerate(sample.raw):
+        message.raw[index] = float(value)
+    message.unit = sample.unit or ""
+    message.header.stamp.sec = sample.meta.collected_at.sec
+    message.header.stamp.nanosec = sample.meta.collected_at.nanosec
 
 
-def make_angle_message(
-    capabilities: DeviceCapabilities,
-) -> ros_messages.HandJointState:
-    """Create one reusable angle message with immutable capability dimensions."""
-
-    if not isinstance(capabilities, DeviceCapabilities):
-        raise ValidationError("capabilities must be DeviceCapabilities")
-    joint_count = len(capabilities.joints)
-    return ros_messages.HandJointState(
-        joint_names=list(capabilities.joint_names),
-        raw=[0.0] * joint_count,
-        percent=[0.0] * joint_count,
-        percent_valid=[False] * joint_count,
-        physical_rad=[0.0] * joint_count,
-        physical_rad_valid=[False] * joint_count,
-    )
+def sample_header(meta: SampleMeta) -> Header:
+    header = Header()
+    header.stamp.sec = meta.collected_at.sec
+    header.stamp.nanosec = meta.collected_at.nanosec
+    return header
 
 
-def telemetry_sample_to_message(
+def state_telemetry_to_message(
     sample: RawVectorSample,
     capability: TelemetryCapability,
-    *,
-    ros_now_ns: int,
-) -> ros_messages.HandTelemetry:
-    """Convert one non-angle raw channel without inventing physical units."""
-
-    if not isinstance(capability, TelemetryCapability):
-        raise ValidationError("capability must be TelemetryCapability")
-    if not isinstance(sample, _RAW_VECTOR_SAMPLE_TYPES):
-        raise ValidationError("sample must be a raw vector SDK sample")
+) -> ros_messages.HandStateTelemetry:
     if len(sample.raw) != prod(capability.shape):
-        raise ValidationError(
-            f"{capability.semantic.value} sample shape does not match capabilities"
-        )
-    return _raw_telemetry_message(
-        semantic=capability.semantic.value,
-        channel_names=capability.channels,
-        raw=sample.raw,
-        raw_unit=capability.raw_unit,
-        raw_scale_note=capability.raw_scale_note,
-        unit_confidence=capability.unit_confidence.value,
-        device_measured=capability.device_measured,
-        device_queried=capability.device_queried,
-        metadata=sample.meta,
-        ros_now_ns=ros_now_ns,
+        raise ValidationError("telemetry sample shape does not match capabilities")
+    return ros_messages.HandStateTelemetry(
+        header=sample_header(sample.meta),
+        unit=sample.unit or "",
+        raw=[float(value) for value in sample.raw],
     )
-
-
-def fault_statuses_to_message(
-    sample: FaultSample,
-    capability: TelemetryCapability,
-    *,
-    ros_now_ns: int,
-) -> ros_messages.HandFaultStatusState | None:
-    """Project decoded per-joint fault bits, or ``None`` when the SDK has none.
-
-    The raw ``~/state/faults`` channel already carries ``sample.raw``. This adds
-    the decoded flags that only some protocol profiles document, and returns
-    ``None`` rather than fabricating all-false statuses for a profile that does
-    not decode them.
-    """
-
-    if not isinstance(sample, FaultSample):
-        raise ValidationError("sample must be FaultSample")
-    if (
-        not isinstance(capability, TelemetryCapability)
-        or capability.semantic is not TelemetrySemantic.FAULTS
-    ):
-        raise ValidationError("capability must describe fault telemetry")
-    if not sample.statuses:
-        return None
-    if len(sample.statuses) != len(capability.channels):
-        raise ValidationError("fault statuses do not match the declared channels")
-    return ros_messages.HandFaultStatusState(
-        joint_names=list(capability.channels),
-        statuses=[
-            ros_messages.HandJointFaultStatus(
-                raw=status.raw,
-                reserved_bits=status.reserved_bits,
-                supported_flags=[
-                    name for name in _FAULT_FLAGS if hasattr(status, name)
-                ],
-                descriptions=list(getattr(status, "descriptions", ())),
-                **{name: getattr(status, name, False) for name in _FAULT_FLAGS},
-            )
-            for status in sample.statuses
-        ],
-        meta=sample_metadata_to_message(sample.meta, ros_now_ns=ros_now_ns),
-    )
-
-
-_FAULT_FLAGS = (
-    "hand_layer_stall",
-    "actuator_layer_stall",
-    "over_current",
-    "over_temperature",
-    "actuator_abnormal",
-    "actuator_offline",
-    "load_overload",
-    "magnetic_encoder_abnormal",
-    "voltage_abnormal",
-    "mcu_over_temperature",
-    "motor_over_temperature",
-    "overload_2",
-    "overload_1",
-    "phase_a_over_current",
-    "phase_c_over_current",
-    "phase_b_over_current",
-    "motor_communication_abnormal",
-    "soft_rotor_lock",
-    "motor_self_test_abnormal",
-    "motor_stall",
-    "motor_rotor_lock",
-)
 
 
 def force_field_to_message(
     sample: ForceFieldSample,
     *,
-    ros_now_ns: int,
-) -> ros_messages.HandForceField:
-    """Preserve per-sensor raw values, absence, validity and source timestamp."""
-    if not isinstance(sample, ForceFieldSample):
-        raise ValidationError("sample must be ForceFieldSample")
-    return ros_messages.HandForceField(
-        name=sample.name,
-        query_channel=sample.query_channel,
-        scale_note=sample.scale_note or "",
-        sensors=[
+    layout: tuple[tuple[int, ...], ...] = (),
+    transpose: bool = False,
+):
+    xyz = sample.name == "xyz"
+    if len(sample.units) != len(sample.raw):
+        raise ValidationError("force units must match sensor slots")
+    fields = ["x", "y", "z"] if xyz else [sample.name]
+    flat = [value for row in layout for value in row]
+    point_count = sum(flat)
+    counts = {len(points) for points in sample.raw if points}
+    if layout and counts <= {point_count}:
+        rows, cols = len(layout), len(layout[0])
+        order = range(point_count)
+        if xyz:
+            rows, cols = len(fields), point_count
+        elif transpose:
+            order = [r * cols + c for c in range(cols) for r in range(rows)]
+            flat = [flat[i] for i in order]
+            rows, cols = cols, rows
+    else:
+        rows = cols = 1 if not xyz and counts == {1} else 0
+        flat = []
+        order = None
+    sensors = []
+    for index, points in enumerate(sample.raw):
+        mask = None if sample.valid_values is None else sample.valid_values[index]
+        raw = []
+        if points:
+            raw = [
+                float(point[axis] if xyz else point)
+                if mask is None or mask[i]
+                else float("nan")
+                for axis in range(len(fields))
+                for i in (order if order is not None else range(len(points)))
+                for point in (points[i],)
+            ]
+        sensors.append(
             ros_messages.ForceSensorValue(
-                sensor_name=name,
-                present=raw is not None,
-                element_count=0 if raw is None else len(raw),
-                component_count=3 if sample.name == "xyz" else 1,
-                raw=[]
-                if raw is None
-                else [
-                    float(component)
-                    for value in raw
-                    for component in (value if sample.name == "xyz" else (value,))
-                ],
-                valid_values=[] if valid is None else list(valid),
-                unit=unit or "",
-                encoding=encoding or "",
+                raw=raw,
             )
-            for name, raw, valid, unit, encoding in zip(
-                sample.sensor_names,
-                sample.raw,
-                sample.valid_values,
-                sample.units,
-                sample.encodings,
-                strict=True,
-            )
-        ],
-        meta=sample_metadata_to_message(sample.meta, ros_now_ns=ros_now_ns),
-    )
-
-
-def force_sample_to_messages(
-    sample: ForceSample,
-    capability: TelemetryCapability,
-    *,
-    ros_now_ns: int,
-) -> ForceMessages:
-    """Convert scalar force data and complete tactile matrices independently."""
-
-    if not isinstance(sample, ForceSample):
-        raise ValidationError("sample must be ForceSample")
-    if (
-        not isinstance(capability, TelemetryCapability)
-        or capability.semantic is not TelemetrySemantic.FORCE
-    ):
-        raise ValidationError("capability must describe force telemetry")
-
-    # The aggregate meta tracks the last completed physical query. A later
-    # L20Lite scalar read must not restamp the older B1..B5 matrix projection.
-    if sample.fields:
-        native = next(
-            (field for field in sample.fields if field.query_channel == "force"), None
         )
-        if native is None:
-            return ForceMessages(telemetry=None, tactile=None)
-        if sample.meta != native.meta:
-            sample = replace(sample, meta=native.meta)
-
-    telemetry = None
-    if sample.raw:
-        if len(capability.shape) != 1 or len(sample.raw) != prod(capability.shape):
-            raise ValidationError("scalar force shape does not match capabilities")
-        telemetry = _raw_telemetry_message(
-            semantic=capability.semantic.value,
-            channel_names=capability.channels,
-            raw=sample.raw,
-            raw_unit=capability.raw_unit,
-            raw_scale_note=capability.raw_scale_note,
-            unit_confidence=capability.unit_confidence.value,
-            device_measured=capability.device_measured,
-            device_queried=capability.device_queried,
-            metadata=sample.meta,
-            ros_now_ns=ros_now_ns,
-        )
-
-    tactile = None
-    if sample.tactile:
-        if len(capability.shape) != 3:
-            raise ValidationError("tactile capability shape must have three dimensions")
-        finger_count, rows, columns = capability.shape
-        if len(sample.tactile) != finger_count or any(
-            matrix.rows != rows or matrix.columns != columns
-            for matrix in sample.tactile
-        ):
-            raise ValidationError("tactile sample shape does not match capabilities")
-        if tuple(matrix.name for matrix in sample.tactile) != capability.channels:
-            raise ValidationError("tactile sample order does not match capabilities")
-        tactile = ros_messages.HandTactileState(
-            fingers=[
-                ros_messages.TactileMatrix(
-                    finger_name=matrix.name,
-                    rows=matrix.rows,
-                    columns=matrix.columns,
-                    raw=[float(value) for row in matrix.raw for value in row],
-                    has_online=matrix.online is not None,
-                    online=False if matrix.online is None else matrix.online,
-                )
-                for matrix in sample.tactile
-            ],
-            raw_unit=capability.raw_unit or "",
-            raw_scale_note=capability.raw_scale_note or "",
-            unit_confidence=capability.unit_confidence.value,
-            meta=sample_metadata_to_message(sample.meta, ros_now_ns=ros_now_ns),
-        )
-
-    tactile_sensors = None
-    force_resultant = None
-    if sample.sensors:
-        if capability.payload_projection is not SampleProjection.TACTILE_DESCRIPTOR:
-            raise ValidationError(
-                "descriptor tactile sensors require the descriptor force capability"
-            )
-        if len(capability.shape) != 1 or len(sample.sensors) != prod(capability.shape):
-            raise ValidationError("descriptor sensor count does not match capabilities")
-        if (
-            tuple(item.metadata.sensor_name for item in sample.sensors)
-            != capability.channels
-        ):
-            raise ValidationError("descriptor sensor order does not match capabilities")
-        tactile_sensors = _tactile_sensor_state_message(sample, ros_now_ns=ros_now_ns)
-        force_resultant = _force_resultant_message(sample, ros_now_ns=ros_now_ns)
-
-    return ForceMessages(
-        telemetry=telemetry,
-        tactile=tactile,
-        tactile_sensors=tactile_sensors,
-        force_resultant=force_resultant,
+    return ros_messages.HandForceField(
+        header=sample_header(sample.meta),
+        rows=rows,
+        cols=cols,
+        units=[unit or "" for unit in sample.units],
+        layout=flat if rows * cols > 1 else [],
+        fields=fields,
+        sensors=sensors,
     )
-
-
-def _tactile_sensor_state_message(
-    sample: ForceSample,
-    *,
-    ros_now_ns: int,
-) -> ros_messages.HandTactileSensorState:
-    """Project every descriptor-decoded fingertip stream without conversion."""
-
-    return ros_messages.HandTactileSensorState(
-        sensors=[
-            ros_messages.HandTactileSensor(
-                finger_name=item.metadata.sensor_name,
-                selected_sensor=item.metadata.selected_sensor,
-                available=item.metadata.available,
-                sensor_type=item.metadata.sensor_type,
-                data_unit=item.metadata.data_unit or "",
-                data_range=item.metadata.data_range,
-                maximum_rows=item.metadata.maximum_rows,
-                maximum_columns=item.metadata.maximum_columns,
-                requested_rows=item.metadata.requested_rows,
-                requested_columns=item.metadata.requested_columns,
-                valid_data_position_mode=item.metadata.valid_data_position_mode,
-                rectangle_fill=item.metadata.rectangle_fill,
-                descriptor=item.metadata.descriptor_text or "",
-                total_data_length=item.metadata.total_data_length,
-                fields=[
-                    ros_messages.HandTactileField(
-                        semantic=field.semantic,
-                        data_type=field.data_type,
-                        element_count=field.element_count,
-                        byte_offset=field.byte_offset,
-                        byte_length=field.byte_length,
-                        component_count=3 if field.semantic == "xyz" else 1,
-                        values=[
-                            float(scalar)
-                            for value in field.values
-                            for scalar in (
-                                value if isinstance(value, tuple) else (value,)
-                            )
-                        ],
-                    )
-                    for field in item.fields
-                ],
-                raw_bytes=list(item.raw_data),
-            )
-            for item in sample.sensors
-        ],
-        meta=sample_metadata_to_message(sample.meta, ros_now_ns=ros_now_ns),
-    )
-
-
-def _force_resultant_message(
-    sample: ForceSample,
-    *,
-    ros_now_ns: int,
-) -> ros_messages.HandNormalForceResultant | None:
-    """Extract one scalar ``FnS`` resultant per fingertip when all expose it."""
-
-    try:
-        resultant = NormalForceResultantSample.from_force_sample(sample)
-    except UnsupportedOperationError:
-        return None
-    return ros_messages.HandNormalForceResultant(
-        finger_names=list(resultant.sensor_names),
-        normal_force_resultant=[float(value) for value in resultant.raw],
-        units=[unit or "" for unit in resultant.units],
-        meta=sample_metadata_to_message(resultant.meta, ros_now_ns=ros_now_ns),
-    )
-
-
-def _raw_telemetry_message(
-    *,
-    semantic: str,
-    channel_names: tuple[str, ...],
-    raw: tuple[int | float, ...],
-    raw_unit: str | None,
-    raw_scale_note: str | None,
-    unit_confidence: str,
-    device_measured: bool,
-    device_queried: bool,
-    metadata: SampleMeta,
-    ros_now_ns: int,
-) -> ros_messages.HandTelemetry:
-    return ros_messages.HandTelemetry(
-        semantic=semantic,
-        channel_names=list(channel_names),
-        raw=[float(value) for value in raw],
-        raw_unit=raw_unit or "",
-        raw_scale_note=raw_scale_note or "",
-        unit_confidence=unit_confidence,
-        device_measured=device_measured,
-        device_queried=device_queried,
-        meta=sample_metadata_to_message(metadata, ros_now_ns=ros_now_ns),
-    )
-
-
-_RAW_VECTOR_SAMPLE_TYPES = (
-    MeasuredSpeedSample,
-    ConfiguredSpeedSample,
-    ConfiguredAccelerationSample,
-    CurrentSample,
-    CurrentLimitSample,
-    TorqueLimitSample,
-    TorqueSample,
-    TemperatureSample,
-    FaultSample,
-    VoltageSample,
-    MotionTimeSample,
-    StallDetectionTimeSample,
-    StallThresholdSample,
-    StallHoldCurrentSample,
-    LimitCompensationSample,
-    PositionKpSample,
-    PositionKdSample,
-    TorqueKdSample,
-)
-
-__all__ = [
-    "ForceMessages",
-    "RawVectorSample",
-    "angle_sample_to_message",
-    "force_field_to_message",
-    "force_sample_to_messages",
-    "make_angle_message",
-    "telemetry_sample_to_message",
-    "update_angle_message",
-]

@@ -21,7 +21,6 @@ MAX_DEVICES = 32
 MAX_SESSIONS = 16
 LEASE_S = 3.0
 FEEDBACK_MAX_AGE_S = 2.0
-DEVICE_ORIGINS = {1, 2, 3, 4}
 
 
 class CommandClient(Protocol):
@@ -44,6 +43,8 @@ class RequestError(ValueError):
 class Sample:
     payload: dict
     received_at: float
+    initial_age_s: float = 0.0
+    identity_generation: str | None = None
 
 
 @dataclass
@@ -52,9 +53,11 @@ class Device:
     client: CommandClient
     epoch: str = field(default_factory=lambda: secrets.token_hex(12))
     generation: str | None = None
-    capabilities: dict | None = None
+    identity_generation: str | None = None
+    description: dict | None = None
     connection: dict = field(default_factory=dict)
     diagnostics: dict = field(default_factory=dict)
+    faults: dict = field(default_factory=dict)
     samples: dict[str, Sample] = field(default_factory=dict)
     history: deque = field(default_factory=lambda: deque(maxlen=HISTORY_SIZE))
     statuses: deque = field(default_factory=lambda: deque(maxlen=64))
@@ -120,26 +123,59 @@ class StateStore:
         device.lease_until = 0.0
         device.target = None
 
-    def invalidate(self, device: Device) -> None:
+    def invalidate(self, device: Device, *, preserve_identity: bool = False) -> None:
         """Invalidate browser edits on restart, reconnect, or identity change."""
+        info = device.samples.get("device_info") if preserve_identity else None
         device.epoch = secrets.token_hex(12)
         device.samples.clear()
+        if info is not None:
+            device.samples["device_info"] = info
         device.history.clear()
         device.statuses.clear()
+        device.faults.clear()
         device.generation = None
         device.last_publication = None
         self._release(device)
 
-    def capabilities(self, name: str, value: dict) -> None:
+    def description(self, name: str, value: dict) -> None:
         with self.lock:
             device = self.devices[name]
-            if device.capabilities == value:
+            if device.description == value:
                 return
-            if device.capabilities is not None:
-                self.invalidate(device)
+            if device.description is not None:
+                previous_info = device.samples.get("device_info")
+                self.invalidate(
+                    device,
+                    preserve_identity=previous_info is not None
+                    and str(
+                        previous_info.identity_generation
+                        or previous_info.payload.get("meta", {}).get(
+                            "connection_generation"
+                        )
+                    )
+                    == str(value.get("connection_generation")),
+                )
             # The publication path retains read-only references between ticks.
             # Own this value and replace it only when its content changes.
-            device.capabilities = copy.deepcopy(value)
+            device.description = copy.deepcopy(value)
+
+    def static_identity(self, name, payload, *, generation=None, initial_only=False):
+        with self.lock:
+            device = self.devices[name]
+            current = (device.description or {}).get("connection_generation")
+            if current is None or (
+                generation is not None and str(current) != str(generation)
+            ):
+                return
+            if initial_only and (
+                device.identity_generation is not None
+                and device.identity_generation != str(current)
+            ):
+                return
+            device.identity_generation = str(current)
+            device.samples["device_info"] = Sample(
+                payload, self.clock(), identity_generation=str(current)
+            )
 
     def update(self, name: str, stream: str, payload: dict) -> None:
         """Retain one immutable sample per stream and distinct angle history."""
@@ -149,26 +185,36 @@ class StateStore:
         )
 
     def _update_owned(
-        self, name: str, stream: str, payload: dict, *, observed_at: float | None = None
+        self,
+        name: str,
+        stream: str,
+        payload: dict,
+        *,
+        observed_at: float | None = None,
+        initial_age_s: float = 0.0,
     ) -> None:
         """Internal ownership transfer; the producer must not retain mutations."""
         observed_at = self.clock() if observed_at is None else observed_at
         with self.lock:
             device = self.devices[name]
             meta = payload.get("meta", {})
-            age = meta.get("age_s")
-            if isinstance(age, (int, float)) and math.isfinite(age):
-                # Include conversion and lock contention before ownership transfer.
-                meta["age_s"] = max(0.0, age) + max(0.0, self.clock() - observed_at)
             generation = str(meta.get("connection_generation", "0"))
-            if meta.get("valid"):
-                if device.generation is not None and generation != device.generation:
-                    if int(generation) < int(device.generation):
-                        return
-                    self.invalidate(device)
-                device.generation = generation
-            elif device.generation is not None and generation != device.generation:
+            if int(meta.get("sequence", "0")) <= 0:
                 return
+            expected = (device.description or {}).get("connection_generation")
+            # Identity can arrive before the new description on another DDS
+            # topic. Keep its latest cache, but expose only matching generations.
+            if (
+                expected is not None
+                and generation != str(expected)
+                and (stream != "device_info" or int(generation) < int(expected))
+            ):
+                return
+            if device.generation is not None and generation != device.generation:
+                if int(generation) < int(device.generation):
+                    return
+                self.invalidate(device)
+            device.generation = generation
             previous = device.samples.get(stream)
             old_meta = previous.payload.get("meta", {}) if previous else {}
             if (
@@ -177,30 +223,27 @@ class StateStore:
                 and int(meta.get("sequence", "0")) < int(old_meta.get("sequence", "0"))
             ):
                 return
+            if previous and old_meta.get("collected_at") and meta.get("collected_at"):
+                old_stamp = old_meta["collected_at"]
+                stamp = meta["collected_at"]
+                if (stamp["sec"], stamp["nanosec"]) < (
+                    old_stamp["sec"],
+                    old_stamp["nanosec"],
+                ):
+                    self.invalidate(device, preserve_identity=True)
+                    device.generation = generation
+                    previous = None
             if previous and (
                 old_meta.get("sequence"),
                 old_meta.get("connection_generation"),
             ) == (meta.get("sequence"), meta.get("connection_generation")):
-                # Preserve elapsed age without adding it twice when a driver
-                # republishes the same sample with an already increasing age.
-                age = meta.get("age_s", math.inf)
-                age = (
-                    age
-                    if isinstance(age, (int, float)) and math.isfinite(age)
-                    else math.inf
-                )
-                elapsed_age = self._age(previous)
-                previous.payload = payload
-                previous.payload["meta"]["age_s"] = max(age, elapsed_age)
-                previous.received_at = self.clock()
+                # Re-publishing a cache entry is not a new acquisition.
                 return
             now = self.clock()
-            device.samples[stream] = Sample(payload, now)
-            if (
-                stream == "angles"
-                and meta.get("valid")
-                and meta.get("origin") in DEVICE_ORIGINS
-            ):
+            device.samples[stream] = Sample(
+                payload, now, initial_age_s + max(0.0, now - observed_at)
+            )
+            if stream == "angles":
                 if len(device.history) == HISTORY_SIZE:
                     device.history_overwritten += 1
                 device.history.append(
@@ -237,16 +280,16 @@ class StateStore:
                                 self._release(device)
 
     def _age(self, sample: Sample) -> float:
-        age = sample.payload.get("meta", {}).get("age_s", math.inf)
+        age = getattr(sample, "initial_age_s", 0.0)
         if not isinstance(age, (int, float)) or not math.isfinite(age):
             return math.inf
         return max(0.0, age) + max(0.0, self.clock() - sample.received_at)
 
     def _ready(self, device: Device, backend_ready: bool | None = None) -> bool:
-        capability = device.capabilities or {}
+        description = device.description or {}
         sample = device.samples.get("angles")
         policy = next(
-            (t for t in capability.get("telemetry", []) if t["semantic"] == "angles"),
+            (t for t in description.get("streams", []) if t["semantic"] == "angles"),
             {},
         )
         maximum_age = policy.get("stale_after_s", FEEDBACK_MAX_AGE_S)
@@ -257,7 +300,7 @@ class StateStore:
             not device.present
             or device.connection.get("angles_hz") == 0
             or device.connection.get("polling_uncertain", False)
-            or not capability.get("identity", {}).get("verified")
+            or not description.get("verified")
             or sample is None
             or sample is device.angles_before_polling
             or self._age(sample) > maximum_age
@@ -265,23 +308,17 @@ class StateStore:
             return False
         meta = sample.payload.get("meta", {})
         raw = sample.payload.get("raw", [])
-        joints = capability.get("joints", [])
-        command = next(
-            (c for c in capability.get("commands", []) if c["semantic"] == "angles"),
-            None,
-        )
-        names = [j["name"] for j in joints]
+        joints = description.get("joints", [])
         return bool(
-            meta.get("valid")
-            and not meta.get("stale")
-            and meta.get("origin") in DEVICE_ORIGINS
-            and meta.get("within_declared_range")
+            int(meta.get("sequence", "0")) > 0
             and len(raw) == len(joints) > 0
             and all(isinstance(v, (float, int)) and math.isfinite(v) for v in raw)
-            and sample.payload.get("joint_names") == names
-            and command
-            and command.get("channel_names") == names
-            and len(command.get("raw_ranges", [])) == len(joints)
+            and all(
+                joint["raw_angle_range"]["minimum"]
+                <= value
+                <= joint["raw_angle_range"]["maximum"]
+                for joint, value in zip(joints, raw, strict=True)
+            )
             and (device.client.is_ready() if backend_ready is None else backend_ready)
         )
 
@@ -298,10 +335,12 @@ class StateStore:
         if not ready and not device.connection.get("angle_echo_test"):
             self._release(device)
         streams = {}
-        telemetry = (device.capabilities or {}).get("telemetry", [])
+        telemetry = (device.description or {}).get("streams", [])
         if detailed:
             policies = {item["semantic"]: item for item in telemetry}
             for name, sample in device.samples.items():
+                if name == "device_info":
+                    continue
                 age = self._age(sample)
                 policy = policies.get(name, policies.get("force", {}))
                 limit = policy.get("stale_after_s", FEEDBACK_MAX_AGE_S)
@@ -333,16 +372,33 @@ class StateStore:
                             and device.connection.get("polling_uncertain", False)
                         )
                         or (name == "angles" and sample is device.angles_before_polling)
-                        or sample.payload.get("meta", {}).get("stale")
                         or age > limit
                     ),
                 }
+        info = device.samples.get("device_info")
+        identity = (
+            info.payload
+            if info is not None
+            and str(
+                info.identity_generation
+                or info.payload.get("meta", {}).get("connection_generation")
+            )
+            == str((device.description or {}).get("connection_generation"))
+            else None
+        )
         return {
             "id": device.name,
             "epoch": device.epoch,
             "generation": device.generation,
-            "capabilities": device.capabilities,
+            "description": device.description,
+            "device_info": identity,
             "connection": device.connection,
+            "faults": {
+                **device.faults,
+                "age_s": max(
+                    0.0, self.clock() - device.faults.get("received_at", self.clock())
+                ),
+            },
             "diagnostics": {
                 **device.diagnostics,
                 "age_s": max(
@@ -372,7 +428,7 @@ class StateStore:
     def _capture_publication(self, details: set[str]) -> tuple[list[dict], dict, dict]:
         """Capture once per display tick, not once per browser.
 
-        Payloads/capabilities/history/status entries are owned, replaced rather
+        Payloads/_internal/description/history/status entries are owned, replaced rather
         than edited, and are read-only to the internal encoder. Mutable connection
         and target values are copied under the lock. Never expose this capture
         directly to a caller or serialize its private controls into shared data.
@@ -509,11 +565,11 @@ class StateStore:
                 or session not in self.sessions
             ):
                 raise RequestError("设备连接或会话已变化")
-            caps = device.capabilities or {}
+            caps = device.description or {}
             if (
                 not device.present
-                or not caps.get("identity", {}).get("verified")
-                or not caps.get("operations", {}).get(action, False)
+                or not caps.get("verified")
+                or action not in caps.get("actions", [])
             ):
                 raise RequestError("设备尚未就绪或不支持该操作")
             if device.owner and self.clock() >= device.lease_until:
@@ -645,7 +701,7 @@ class StateStore:
                 if request.get("generation") != device.generation:
                     raise RequestError("设备连接代次已变化")
                 index, value = request.get("index"), request.get("value")
-                joints = device.capabilities["joints"]
+                joints = device.description["joints"]
                 if type(index) is not int or not 0 <= index < len(joints):
                     raise RequestError("控制通道无效")
                 if type(value) not in (int, float) or not math.isfinite(value):

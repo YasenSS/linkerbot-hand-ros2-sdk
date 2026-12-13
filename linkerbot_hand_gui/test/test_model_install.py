@@ -89,7 +89,8 @@ def test_o30_without_verified_decoder_remains_displayable(tmp_path, side):
     )
     description = catalog.describe(
         {
-            "identity": {"model": "O30", "side": side},
+            "model": "O30",
+            "side": side,
             "joints": [{"name": "thumb_rotation"}],
         }
     )
@@ -137,14 +138,15 @@ def o30_catalog(tmp_path):
             "</joint>"
         )
     urdf += "</robot>"
-    capabilities = {
-        "identity": {"model": "O30", "side": "left"},
+    description = {
+        "model": "O30",
+        "side": "left",
         "joints": [
             {"name": name, "raw_angle_range": {"minimum": 0, "maximum": 255}}
             for name, _ in O30_CHANNELS
         ],
     }
-    return model_catalog(tmp_path, "o30", urdf), capabilities
+    return model_catalog(tmp_path, "o30", urdf), description
 
 
 @pytest.mark.parametrize("side", ["left", "right"])
@@ -152,13 +154,13 @@ def o30_catalog(tmp_path):
 def test_o30_binds_all_channels_by_name_with_increasing_raw(
     o30_catalog, side, reordered
 ):
-    catalog, capabilities = o30_catalog
-    capabilities["identity"]["side"] = side
+    catalog, description = o30_catalog
+    description["side"] = side
     expected = list(O30_CHANNELS)
     if reordered:
-        capabilities["joints"].reverse()
+        description["joints"].reverse()
         expected.reverse()
-    description = catalog.describe(capabilities)
+    description = catalog.describe(description)
     assert description["available"], description
     assert len(description["binding"]) == 20
     for index, ((_, urdf_name), binding) in enumerate(
@@ -176,10 +178,10 @@ def test_o30_binds_all_channels_by_name_with_increasing_raw(
 
 
 def test_o30_cached_binding_follows_raw_range_changes(o30_catalog):
-    catalog, capabilities = o30_catalog
-    first = catalog.describe(capabilities)
-    capabilities["joints"][0]["raw_angle_range"]["maximum"] = 200
-    second = catalog.describe(capabilities)
+    catalog, description = o30_catalog
+    first = catalog.describe(description)
+    description["joints"][0]["raw_angle_range"]["maximum"] = 200
+    second = catalog.describe(description)
     assert first["binding"][0]["raw_maximum"] == 255
     assert second["binding"][0]["raw_maximum"] == 200
 
@@ -195,18 +197,18 @@ def test_o30_cached_binding_follows_raw_range_changes(o30_catalog):
     ],
 )
 def test_o30_invalid_raw_ranges_do_not_produce_bindings(o30_catalog, raw_range):
-    catalog, capabilities = o30_catalog
-    capabilities["joints"][0]["raw_angle_range"] = raw_range
-    description = catalog.describe(capabilities)
+    catalog, description = o30_catalog
+    description["joints"][0]["raw_angle_range"] = raw_range
+    description = catalog.describe(description)
     assert not description["available"]
     assert "模型配置不兼容" in description["reason"]
 
 
 def test_o30_urdf_joint_mismatch_is_rejected(o30_catalog):
-    catalog, capabilities = o30_catalog
+    catalog, description = o30_catalog
     path = catalog.file("linkerhand_o30/hand.urdf")
     path.write_text(path.read_text().replace('name="thumb_ip"', 'name="unknown"'))
-    description = catalog.describe(capabilities)
+    description = catalog.describe(description)
     assert not description["available"]
     assert "URDF joints disagree" in description["reason"]
 
@@ -231,7 +233,8 @@ def test_existing_pose_binding_still_requires_valid_decoder(tmp_path, include_de
     catalog = model_catalog(tmp_path, "l6", urdf, decoder if include_decoder else None)
     description = catalog.describe(
         {
-            "identity": {"model": "L6", "side": "left"},
+            "model": "L6",
+            "side": "left",
             "joints": [{"name": n} for n in names],
         }
     )

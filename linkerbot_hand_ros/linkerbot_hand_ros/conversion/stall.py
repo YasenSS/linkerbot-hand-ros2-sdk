@@ -2,23 +2,20 @@
 
 from __future__ import annotations
 
-from linkerbot_hand import (
-    DeviceCapabilities,
-    HandSnapshot,
-    TelemetrySemantic,
-    ValidationError,
-)
+from linkerbot_hand import HandSnapshot, TelemetrySemantic, ValidationError
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 
 from linkerbot_hand_msgs import msg as ros_messages
 
-from .state import RawVectorSample, telemetry_sample_to_message
+from .state import sample_header, state_telemetry_to_message
 
 
 def stall_protection_to_message(
     snapshot: HandSnapshot,
     capabilities: DeviceCapabilities,
     *,
-    ros_now_ns: int,
+    connection_generation: int = 0,
+    ros_now_ns: int | None = None,
 ) -> ros_messages.HandStallProtectionState | None:
     """Return stall state once all supported fields have cached samples."""
 
@@ -36,46 +33,25 @@ def stall_protection_to_message(
         return None
     if stall.threshold is not None and thresholds is None:
         return None
-    return ros_messages.HandStallProtectionState(
-        channel_names=list(stall.channels),
-        detection_times=_stall_field_message(
-            detection,
-            TelemetrySemantic.STALL_DETECTION_TIMES,
-            capabilities,
-            ros_now_ns=ros_now_ns,
-        ),
-        thresholds=_stall_field_message(
-            thresholds,
-            TelemetrySemantic.STALL_THRESHOLDS,
-            capabilities,
-            ros_now_ns=ros_now_ns,
-        )
-        if stall.threshold is not None and thresholds is not None
-        else ros_messages.HandTelemetry(),
-        hold_currents=_stall_field_message(
-            hold_currents,
-            TelemetrySemantic.STALL_HOLD_CURRENTS,
-            capabilities,
-            ros_now_ns=ros_now_ns,
-        ),
+    samples = {
+        "detection_times": (detection, TelemetrySemantic.STALL_DETECTION_TIMES),
+        "hold_currents": (hold_currents, TelemetrySemantic.STALL_HOLD_CURRENTS),
+    }
+    if stall.threshold is not None and thresholds is not None:
+        samples["thresholds"] = (thresholds, TelemetrySemantic.STALL_THRESHOLDS)
+    values = {}
+    for name, (sample, semantic) in samples.items():
+        capability = capabilities.telemetry_channel(semantic)
+        if capability is None:
+            raise ValidationError(f"missing {semantic.value} telemetry capability")
+        message = state_telemetry_to_message(sample, capability)
+        values[name] = message.raw
+        values[f"{name}_unit"] = message.unit
+    oldest = min(
+        (sample.meta for sample, _ in samples.values()),
+        key=lambda meta: (meta.collected_at.sec, meta.collected_at.nanosec),
     )
-
-
-def _stall_field_message(
-    sample: RawVectorSample,
-    semantic: TelemetrySemantic,
-    capabilities: DeviceCapabilities,
-    *,
-    ros_now_ns: int,
-) -> ros_messages.HandTelemetry:
-    capability = capabilities.telemetry_channel(semantic)
-    if capability is None:
-        raise ValidationError(f"missing {semantic.value} telemetry capability")
-    return telemetry_sample_to_message(
-        sample,
-        capability,
-        ros_now_ns=ros_now_ns,
-    )
+    return ros_messages.HandStallProtectionState(header=sample_header(oldest), **values)
 
 
 __all__ = ["stall_protection_to_message"]

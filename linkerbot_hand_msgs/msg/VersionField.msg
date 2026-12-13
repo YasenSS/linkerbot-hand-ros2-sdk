@@ -1,8 +1,2 @@
-bool available
-uint8[] raw_bytes
-string raw_text
+# 空字符串表示未提供。
 string text
-bool has_semantic_version
-uint32 major
-uint32 minor
-uint32 patch

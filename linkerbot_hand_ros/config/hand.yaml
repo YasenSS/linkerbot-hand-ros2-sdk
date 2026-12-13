@@ -40,6 +40,9 @@ linkerbot_hand:
     force_ys_hz: 0.0
     force_zs_hz: 0.0
     force_t_hz: 0.0
+    force_x_hz: 0.0
+    force_y_hz: 0.0
+    force_z_hz: 0.0
     temperature_hz: 0.0
     current_hz: 0.0
     faults_hz: 0.0

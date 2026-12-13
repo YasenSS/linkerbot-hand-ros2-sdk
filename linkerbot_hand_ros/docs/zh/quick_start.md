@@ -137,12 +137,10 @@ ros2 launch linkerbot_hand_ros hand.launch.py discover:=true
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-应看到 `active`、`identity.verified=true`，以及角度 `meta.valid=true`、`stale=false`。
-`joint_names` 给出数组顺序；raw、percent 和物理弧度分别有有效性标记。
+应看到 `active`、`设备身份已验证` 和角度 meta.sequence > 0，并检查采集时间和连接代次。数组顺序来自 client.joint_names；迁移说明见[消息字段](messages.md)。
 
 ## 6. 结束或继续
 

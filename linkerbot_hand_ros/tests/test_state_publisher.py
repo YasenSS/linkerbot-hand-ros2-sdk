@@ -1,719 +1,413 @@
+"""Acquisition deduplication, subscription demand, ownership and clock isolation."""
+
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from linkerbot_hand import (
-    AngleFeedbackPolicy,
-    AngleSample,
-    DataOrigin,
-    FaultSample,
-    ForceSample,
-    JointFaultStatus,
-    SampleMeta,
-    TactileFieldDescriptor,
-    TactileFieldSample,
-    TactileSensorMetadata,
-    TactileSensorSample,
-    TelemetrySemantic,
-    get_declared_capabilities,
-)
+from linkerbot_hand import AngleFeedbackPolicy, AngleSample, DataOrigin, HandSnapshot
+from linkerbot_hand.api._projections import project_snapshot
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand_ros.driver_interfaces import DriverInterfaces
 from linkerbot_hand_ros.state_publisher import SnapshotPublisher
+from sample_data import Node, build_force, meta, o30_force, sensor_sample, snapshot
 
 
-class FailingPublisherNode:
-    def __init__(self) -> None:
-        self.plain: list[object] = []
-        self.lifecycle: list[object] = []
-        self.destroyed_plain: list[object] = []
-        self.destroyed_lifecycle: list[object] = []
-
-    def create_publisher(self, *_args, **_kwargs):
-        publisher = object()
-        self.plain.append(publisher)
-        return publisher
-
-    def create_lifecycle_publisher(self, *_args, **_kwargs):
-        if len(self.lifecycle) == 3:
-            raise RuntimeError("lifecycle publisher construction failed")
-        publisher = object()
-        self.lifecycle.append(publisher)
-        return publisher
-
-    def destroy_publisher(self, publisher) -> None:
-        self.destroyed_plain.append(publisher)
-
-    def destroy_lifecycle_publisher(self, publisher) -> None:
-        self.destroyed_lifecycle.append(publisher)
-
-
-def test_partial_construction_rolls_back_plain_and_lifecycle_publishers():
-    node = FailingPublisherNode()
-    capabilities = get_declared_capabilities("o6", side="right")
-
-    with pytest.raises(RuntimeError, match="construction failed"):
-        SnapshotPublisher(node, capabilities).create()
-
-    assert set(node.destroyed_plain) == set(node.plain)
-    assert set(node.destroyed_lifecycle) == set(node.lifecycle)
-
-
-class RecordingPublisherNode(FailingPublisherNode):
-    """Records every publisher without ever failing construction."""
-
-    def create_lifecycle_publisher(self, *_args, **_kwargs):
-        publisher = object()
-        self.lifecycle.append(publisher)
-        return publisher
-
-
-@pytest.mark.parametrize(
-    ("model", "side"),
-    [
-        ("l6", "right"),
-        ("o6", "right"),
-        ("l20lite", "right"),
-        ("l20", "right"),
-        ("o20", "right"),
-        ("l30", None),
-        ("o30", "left"),
-        ("o30", "right"),
-    ],
-)
-def test_destroy_releases_every_publisher_it_created(model, side):
-    """``destroy()`` must not leak any publisher for any model.
-
-    O30 declares descriptor tactile, so it also creates
-    ``~/state/tactile_sensors`` and ``~/state/normal_force_resultant``. A
-    hand-maintained destroy list silently leaked exactly those two.
-    """
-
-    node = RecordingPublisherNode()
-    capabilities = get_declared_capabilities(model, side=side)
-    publisher = SnapshotPublisher(node, capabilities).create()
-
-    publisher.destroy()
-
-    assert node.lifecycle, "model created no lifecycle publishers"
-    assert set(node.destroyed_lifecycle) == set(node.lifecycle)
-    assert set(node.destroyed_plain) == set(node.plain)
-    assert len(node.destroyed_lifecycle) == len(node.lifecycle)
-    assert len(node.destroyed_plain) == len(node.plain)
-
-
-def test_destroy_is_idempotent():
-    node = RecordingPublisherNode()
-    capabilities = get_declared_capabilities("o30", side="left")
-    publisher = SnapshotPublisher(node, capabilities).create()
-
-    publisher.destroy()
-    destroyed = len(node.destroyed_lifecycle) + len(node.destroyed_plain)
-    publisher.destroy()
-
-    assert len(node.destroyed_lifecycle) + len(node.destroyed_plain) == destroyed
-
-
-class FlakyPublisher:
-    def __init__(self) -> None:
-        self.calls = 0
-
-    def publish(self, _message: object) -> None:
-        self.calls += 1
-        if self.calls == 1:
-            raise RuntimeError("publication failed")
-
-
-def test_failed_publication_does_not_suppress_retry():
-    metadata = SampleMeta(
-        sequence=1,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_RESPONSE,
-        within_declared_range=True,
-    )
-    snapshot = SimpleNamespace(
-        angles=AngleSample(
-            raw=(1, 2, 3, 4, 5, 6),
-            percent=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
-            physical_rad=(None, None, None, None, None, None),
-            meta=metadata,
-        ),
-        measured_speeds=None,
-        configured_speeds=None,
-        configured_accelerations=None,
-        currents=None,
-        current_limits=None,
-        torques_limits=None,
-        torques=None,
-        temperatures=None,
-        faults=None,
-        voltages=None,
-        motion_times=None,
-        limit_compensations=None,
-        position_kp=None,
-        position_kd=None,
-        torque_kd=None,
-        force=None,
-        stall_detection_times=None,
-        stall_thresholds=None,
-        stall_hold_currents=None,
-        device_info=None,
-    )
-    publisher = SnapshotPublisher.__new__(SnapshotPublisher)
-    publisher._lock = threading.RLock()
-    publisher._published = {}
-    publisher._angles_publisher = FlakyPublisher()
-    publisher._telemetry_publishers = {}
-    publisher._force_publisher = None
-    publisher._tactile_publisher = None
-    publisher._stall_publisher = None
-    publisher._set_conversion_capabilities(
-        get_declared_capabilities("o6", side="right")
-    )
-
-    with pytest.raises(RuntimeError, match="publication failed"):
-        publisher.publish_snapshot(
-            snapshot,
-            ros_now_ns=1,
-            angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
-        )
-
-    assert publisher._published == {}
-    assert (
-        publisher.publish_snapshot(
-            snapshot,
-            ros_now_ns=1,
-            angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
-        )
-        == 1
-    )
-    assert (
-        publisher.publish_snapshot(
-            snapshot,
-            ros_now_ns=1,
-            angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
-        )
-        == 0
+def publish(publisher, value, **options):
+    return publisher.publish_snapshot(
+        value,
+        ros_now_ns=99,
+        angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
+        **options,
     )
 
 
-class RecordingStatePublisher:
-    def __init__(self) -> None:
-        self.messages: list[object] = []
-
-    def publish(self, message: object) -> None:
-        self.messages.append(message)
-
-
-def _publisher_for_angle_test() -> SnapshotPublisher:
-    publisher = SnapshotPublisher.__new__(SnapshotPublisher)
-    publisher._lock = threading.RLock()
-    publisher._published = {}
-    publisher._angles_publisher = RecordingStatePublisher()
-    publisher._telemetry_publishers = {}
-    publisher._force_publisher = None
-    publisher._tactile_publisher = None
-    publisher._stall_publisher = None
-    publisher._set_conversion_capabilities(
-        get_declared_capabilities("o6", side="right")
-    )
-    return publisher
-
-
-def _snapshot_with_angles(metadata: SampleMeta) -> SimpleNamespace:
-    return SimpleNamespace(
-        angles=AngleSample(
-            raw=(1, 2, 3, 4, 5, 6),
-            percent=(1.0, 2.0, 3.0, 4.0, 5.0, 6.0),
-            physical_rad=(None, None, None, None, None, None),
-            meta=metadata,
-        ),
-        measured_speeds=None,
-        configured_speeds=None,
-        configured_accelerations=None,
-        currents=None,
-        current_limits=None,
-        torques_limits=None,
-        torques=None,
-        temperatures=None,
-        faults=None,
-        voltages=None,
-        motion_times=None,
-        limit_compensations=None,
-        position_kp=None,
-        position_kd=None,
-        torque_kd=None,
-        force=None,
-        stall_detection_times=None,
-        stall_thresholds=None,
-        stall_hold_currents=None,
-        device_info=None,
-    )
-
-
-@pytest.mark.parametrize(
-    ("policy", "expected_publications"),
-    (
-        (AngleFeedbackPolicy.QUERY_ONLY, 0),
-        (AngleFeedbackPolicy.COMMAND_FEEDBACK_ONLY, 1),
-        (AngleFeedbackPolicy.ADAPTIVE, 1),
-    ),
-)
-def test_angle_command_feedback_publication_matches_policy(
-    policy,
-    expected_publications,
+@pytest.mark.parametrize("reconnect_during_read", [False, True])
+def test_state_path_drops_a_snapshot_when_its_profile_crosses_a_connection(
+    reconnect_during_read,
 ):
-    metadata = SampleMeta(
-        sequence=1,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-        within_declared_range=True,
+    base = get_declared_capabilities("O30", side="right")
+    old_caps, force = build_force(
+        base,
+        sensors=(sensor_sample("thumb", 1, "Fn_U8_4", bytes(4), rows=2, columns=2),),
     )
-    publisher = _publisher_for_angle_test()
-
-    publications = publisher.publish_snapshot(
-        _snapshot_with_angles(metadata),
-        ros_now_ns=1,
-        angle_feedback_policy=policy,
+    new_caps, _ = build_force(
+        base,
+        sensors=(sensor_sample("thumb", 1, "xyz_I16_4", bytes(24), rows=2, columns=2),),
     )
+    old = snapshot(old_caps, force=force)
+    new = project_snapshot(replace(old._source, connection_generation=2), new_caps)
+    current = old if reconnect_during_read else new
 
-    assert publications == expected_publications
-    assert len(publisher._angles_publisher.messages) == expected_publications
+    def profile():
+        nonlocal current
+        current = new
+        return new_caps
 
-
-def test_query_only_publishes_query_after_suppressing_command_feedback():
-    command_feedback = SampleMeta(
-        sequence=1,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
-        within_declared_range=True,
+    node = Node()
+    publisher = SnapshotPublisher(node, old_caps).create()
+    owner = DriverInterfaces.__new__(DriverInterfaces)
+    owner.snapshot = publisher
+    owner._device = lambda: SimpleNamespace(
+        _get_profile=profile, get_snapshot=lambda: current
     )
-    query_response = replace(
-        command_feedback,
-        sequence=2,
-        origin=DataOrigin.DEVICE_RESPONSE,
+    owner._configuration = SimpleNamespace(
+        polling_plan=SimpleNamespace(angle_feedback=AngleFeedbackPolicy.ADAPTIVE)
     )
-    publisher = _publisher_for_angle_test()
+    owner._node = SimpleNamespace()
+    owner._metrics = SimpleNamespace(record_state_success=lambda: None)
+    try:
+        publish(publisher, old, capabilities=old_caps)
+        descriptions = node.publishers["~/_internal/description"].messages
+        count = len(descriptions)
+        owner._publish_snapshot(old)
+        assert len(descriptions) == count
+        assert [f.semantic for s in descriptions[-1].sensors for f in s.fields] == [
+            "fn"
+        ]
+        owner._publish_snapshot(new)
+        assert descriptions[-1].connection_generation == 2
+        assert [f.semantic for s in descriptions[-1].sensors for f in s.fields] == [
+            "xyz"
+        ]
+    finally:
+        publisher.destroy()
 
+
+def test_failed_publish_retries_without_losing_the_acquisition():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    view = HandSnapshot(angles=AngleSample((1,) * 6, meta()))
+    target = node.publishers["~/state/angles"]
+    original = target.publish
+    target.publish = lambda message: (_ for _ in ()).throw(RuntimeError("failed"))
+    with pytest.raises(RuntimeError, match="failed"):
+        publish(publisher, view)
+    target.publish = original
+    assert publish(publisher, view) == 1
+    assert publish(publisher, view) == 0
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "L20Lite", "L20", "O20", "L30", "O30"])
+def test_destroy_releases_every_owned_publisher_once(model):
+    caps = get_declared_capabilities(
+        model, **({} if model == "L30" else {"side": "right"})
+    )
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
     assert (
-        publisher.publish_snapshot(
-            _snapshot_with_angles(command_feedback),
-            ros_now_ns=1,
+        "~/state/faults" not in node.publishers
+        and "~/state/fault_statuses" not in node.publishers
+    )
+    publisher.destroy()
+    publisher.destroy()
+    assert len(node.destroyed) == len(node.publishers) == len(set(node.destroyed))
+
+
+def test_partial_create_rolls_back_owned_publishers():
+    node = Node()
+    original = node.create_lifecycle_publisher
+
+    def create(*args, **kwargs):
+        if len(node.publishers) == 4:
+            raise RuntimeError("construction failed")
+        return original(*args, **kwargs)
+
+    node.create_lifecycle_publisher = create
+    with pytest.raises(RuntimeError, match="construction failed"):
+        SnapshotPublisher(node, get_declared_capabilities("O6", side="right")).create()
+    assert len(node.destroyed) == len(node.publishers)
+
+
+def test_tactile_values_follow_demand_and_keep_stamp_without_duplicate_topics():
+    caps, force = o30_force()
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    for name in ("fn", "fns"):
+        node.publishers[f"~/state/force_{name}"].subscribers = 0
+    view = snapshot(caps, force=force)
+    publish(publisher, view, capabilities=caps)
+    assert not node.publishers["~/state/force_fn"].messages
+    assert not {
+        "~/state/tactile_sensors",
+        "~/state/tactile",
+        "~/state/normal_force_resultant",
+        "~/state/force",
+    }.intersection(node.publishers)
+    for name in ("fn", "fns"):
+        node.publishers[f"~/state/force_{name}"].subscribers = 1
+    assert publish(publisher, view) == 2
+    assert (
+        node.publishers["~/state/force_fn"].messages[-1].header
+        == node.publishers["~/state/force_fns"].messages[-1].header
+    )
+    assert publish(publisher, view) == 0
+
+
+def test_query_only_excludes_command_feedback_using_health_origin():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    p = SnapshotPublisher(node, caps).create()
+    view = HandSnapshot(angles=AngleSample((1,) * 6, meta()))
+    assert (
+        p.publish_snapshot(
+            view,
+            ros_now_ns=0,
             angle_feedback_policy=AngleFeedbackPolicy.QUERY_ONLY,
+            angle_origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
         )
         == 0
     )
     assert (
-        publisher.publish_snapshot(
-            _snapshot_with_angles(query_response),
-            ros_now_ns=2,
+        p.publish_snapshot(
+            view,
+            ros_now_ns=0,
             angle_feedback_policy=AngleFeedbackPolicy.QUERY_ONLY,
+            angle_origin=DataOrigin.DEVICE_RESPONSE,
         )
         == 1
     )
-    assert len(publisher._angles_publisher.messages) == 1
 
 
-class RecordingCapabilityPublisher:
-    def __init__(self) -> None:
-        self.messages: list[object] = []
-
-    def publish(self, message: object) -> None:
-        self.messages.append(message)
-
-
-class BlockingStatePublisher(RecordingStatePublisher):
-    def __init__(self) -> None:
-        super().__init__()
-        self.started = threading.Event()
-        self.release = threading.Event()
-
-    def publish(self, message: object) -> None:
-        self.started.set()
-        assert self.release.wait(timeout=1.0)
-        super().publish(message)
-
-
-def test_capability_update_waits_for_inflight_reusable_state_message():
-    metadata = SampleMeta(
-        sequence=1,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_RESPONSE,
-        within_declared_range=True,
+def test_clock_change_excludes_old_cache_and_preserves_physical_generation():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    p = SnapshotPublisher(node, caps).create()
+    first = HandSnapshot(angles=AngleSample((1,) * 6, meta(1)))
+    publish(p, first, capabilities=caps)
+    previous = (
+        node.publishers["~/_internal/description"].messages[-1].connection_generation
     )
-    publisher = _publisher_for_angle_test()
-    blocking = BlockingStatePublisher()
-    publisher._angles_publisher = blocking
-    capabilities = get_declared_capabilities("o6", side="right")
-    publisher._capabilities_publisher = RecordingCapabilityPublisher()
-    publisher._published_capabilities = capabilities
-    state_thread = threading.Thread(
-        target=lambda: publisher.publish_snapshot(
-            _snapshot_with_angles(metadata),
-            ros_now_ns=1,
-            angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
-        )
+    assert publish(p, first, capabilities=caps, clock_revision=1) == 0
+    second = HandSnapshot(angles=AngleSample((2,) * 6, meta(2)))
+    publish(p, second, capabilities=caps, clock_revision=1)
+    message = node.publishers["~/state/angles"].messages[-1]
+    assert (
+        node.publishers["~/_internal/description"].messages[-1].connection_generation
+        == previous
     )
-    capability_updated = threading.Event()
-    capability_thread = threading.Thread(
-        target=lambda: (
-            publisher.publish_capabilities(capabilities),
-            capability_updated.set(),
-        )
+    assert list(message.raw) == [2.0] * 6
+
+
+def test_reconnect_reuses_sequence_without_dropping_new_samples():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    p = SnapshotPublisher(node, caps).create()
+    from dataclasses import replace
+
+    from linkerbot_hand.api._readings import AngleSample as NativeAngles
+    from sample_data import native_meta
+
+    view = snapshot(caps, angles=NativeAngles(raw=(1,) * 6, meta=native_meta(1)))
+    publish(p, view, capabilities=caps)
+    from linkerbot_hand.api._projections import project_snapshot
+
+    view = project_snapshot(replace(view._source, connection_generation=2), caps)
+    assert publish(p, view, capabilities=caps) == 1
+
+
+def test_capability_update_waits_for_inflight_reusable_message():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    p = SnapshotPublisher(node, caps).create()
+    entered = threading.Event()
+    release = threading.Event()
+    updated = threading.Event()
+    original = node.publishers["~/state/angles"].publish
+
+    def blocking(message):
+        entered.set()
+        assert release.wait(2)
+        original(message)
+
+    node.publishers["~/state/angles"].publish = blocking
+    worker = threading.Thread(
+        target=lambda: publish(p, HandSnapshot(angles=AngleSample((1,) * 6, meta())))
     )
+    update = threading.Thread(
+        target=lambda: (p.publish_description(caps), updated.set())
+    )
+    worker.start()
+    assert entered.wait(1)
+    update.start()
     try:
-        state_thread.start()
-        assert blocking.started.wait(timeout=1.0)
-        capability_thread.start()
-        assert not capability_updated.wait(timeout=0.05)
-        blocking.release.set()
-        state_thread.join(timeout=1.0)
-        capability_thread.join(timeout=1.0)
+        assert not updated.wait(0.02)
     finally:
-        blocking.release.set()
-        state_thread.join(timeout=1.0)
-        capability_thread.join(timeout=1.0)
-
-    assert not state_thread.is_alive()
-    assert not capability_thread.is_alive()
-    assert capability_updated.is_set()
+        release.set()
+        worker.join(2)
+        update.join(2)
+    assert not worker.is_alive() and not update.is_alive() and updated.is_set()
 
 
-def test_capability_publisher_emits_runtime_firmware_degradation_once():
-    capabilities = get_declared_capabilities("o6", side="right")
-    verified = replace(
-        capabilities,
-        identity=replace(capabilities.identity, verified=True, firmware="1.1.2"),
-    )
-    degraded = replace(
-        verified,
-        firmware_unsupported_telemetry=(TelemetrySemantic.FORCE,),
-    )
-    publisher = SnapshotPublisher.__new__(SnapshotPublisher)
-    publisher._lock = threading.RLock()
-    publisher._capabilities_publisher = RecordingCapabilityPublisher()
-    publisher._published_capabilities = None
-
-    assert publisher.publish_capabilities_if_changed(verified)
-    assert not publisher.publish_capabilities_if_changed(verified)
-    assert publisher.publish_capabilities_if_changed(degraded)
-    assert not publisher.publish_capabilities_if_changed(degraded)
-    assert len(publisher._capabilities_publisher.messages) == 2
-    assert publisher._capabilities_publisher.messages[
-        -1
-    ].firmware_unsupported_telemetry == ["force"]
+def test_joint_state_without_calibration_preserves_raw_values_and_acquisition_stamp():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node(joint_states=True)
+    publisher = SnapshotPublisher(node, caps).create()
+    angles = AngleSample((0, 1, 127, 128, 254, 255), meta(7))
+    view = HandSnapshot(angles=angles)
+    assert publish(publisher, view) == 2
+    message = node.publishers["~/joint_states"].messages[-1]
+    raw_message = node.publishers["~/state/angles"].messages[-1]
+    assert list(message.position) == list(angles.raw)
+    assert not message.name and not message.velocity and not message.effort
+    assert not message.header.frame_id
+    assert message.header.stamp.sec == raw_message.header.stamp.sec == 7
+    assert message.header.stamp.nanosec == raw_message.header.stamp.nanosec == 123
+    assert publish(publisher, view) == 0
 
 
-def _o30_force_sample(metadata: SampleMeta) -> ForceSample:
-    descriptors = (
-        TactileFieldDescriptor(
-            semantic="FnS",
-            data_type="U16",
-            element_count=1,
-            byte_offset=0,
-            byte_length=2,
-        ),
-        TactileFieldDescriptor(
-            semantic="Fn",
-            data_type="U8",
-            element_count=70,
-            byte_offset=2,
-            byte_length=70,
-        ),
-    )
-    sensors = []
-    for index, name in enumerate(
-        ("thumb", "index", "middle", "ring", "pinky"), start=1
-    ):
-        normal_force = tuple((index + cell) & 0xFF for cell in range(70))
-        sensors.append(
-            TactileSensorSample(
-                metadata=TactileSensorMetadata(
-                    selected_sensor=index,
-                    sensor_name=name,
-                    sensor_type="TSSP_JZG",
-                    data_unit="g",
-                    data_range=255,
-                    maximum_rows=10,
-                    maximum_columns=7,
-                    requested_rows=10,
-                    requested_columns=7,
-                    valid_data_position_mode=False,
-                    rectangle_fill=False,
-                    descriptor_text="FnS_U16_1;Fn_U8_70",
-                    field_descriptors=descriptors,
-                    total_data_length=72,
-                ),
-                raw_data=(index * 3).to_bytes(2, "little") + bytes(normal_force),
-                fields=(
-                    TactileFieldSample(
-                        semantic="FnS",
-                        data_type="U16",
-                        element_count=1,
-                        byte_offset=0,
-                        byte_length=2,
-                        values=(index * 3,),
-                    ),
-                    TactileFieldSample(
-                        semantic="Fn",
-                        data_type="U8",
-                        element_count=70,
-                        byte_offset=2,
-                        byte_length=70,
-                        values=normal_force,
-                    ),
+def test_joint_state_still_uses_raw_when_calibration_exists():
+    from dataclasses import replace
+
+    from linkerbot_hand import Confidence
+    from linkerbot_hand.capabilities.types import PhysicalAngleMapping
+
+    caps = get_declared_capabilities("O6", side="right")
+    caps = replace(
+        caps,
+        joints=tuple(
+            replace(
+                j,
+                physical_angle_mapping=PhysicalAngleMapping(
+                    0, 255, 0.0, 1.5, Confidence.MEASURED
                 ),
             )
+            for j in caps.joints
+        ),
+    )
+    node = Node(joint_states=True)
+    publisher = SnapshotPublisher(node, caps).create()
+    angles = AngleSample((255,) * 6, meta(7))
+    publish(publisher, HandSnapshot(angles=angles))
+    message = node.publishers["~/joint_states"].messages[-1]
+    assert list(message.position) == [255.0] * 6
+    assert not message.name and not message.velocity and not message.effort
+    assert message.header.stamp.sec == 7 and message.header.stamp.nanosec == 123
+
+
+def test_failed_joint_state_publish_retries_without_repeating_raw_topic():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node(joint_states=True)
+    publisher = SnapshotPublisher(node, caps).create()
+    view = HandSnapshot(angles=AngleSample((255,) * 6, meta(7)))
+    target = node.publishers["~/joint_states"]
+    original = target.publish
+    target.publish = lambda message: (_ for _ in ()).throw(RuntimeError("failed"))
+    with pytest.raises(RuntimeError, match="failed"):
+        publish(publisher, view)
+    target.publish = original
+    assert publish(publisher, view) == 1
+    assert len(node.publishers["~/state/angles"].messages) == 1
+    assert len(target.messages) == 1
+    assert publish(publisher, view) == 0
+
+
+def test_joint_state_rejects_old_clock_samples_and_query_only_command_feedback():
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node(joint_states=True)
+    publisher = SnapshotPublisher(node, caps).create()
+    view = HandSnapshot(angles=AngleSample((1,) * 6, meta(1)))
+    assert publish(publisher, view) == 2
+    assert publish(publisher, view, clock_revision=1) == 0
+    view = HandSnapshot(angles=AngleSample((2,) * 6, meta(2)))
+    assert (
+        publisher.publish_snapshot(
+            view,
+            clock_revision=1,
+            angle_feedback_policy=AngleFeedbackPolicy.QUERY_ONLY,
+            angle_origin=DataOrigin.DEVICE_COMMAND_FEEDBACK,
         )
-    return ForceSample(raw=(), tactile=(), sensors=tuple(sensors), meta=metadata)
-
-
-def _empty_snapshot(**overrides: object) -> SimpleNamespace:
-    fields = {
-        name: None
-        for name in (
-            "angles",
-            "measured_speeds",
-            "configured_speeds",
-            "configured_accelerations",
-            "currents",
-            "current_limits",
-            "torques_limits",
-            "torques",
-            "temperatures",
-            "faults",
-            "voltages",
-            "motion_times",
-            "limit_compensations",
-            "position_kp",
-            "position_kd",
-            "torque_kd",
-            "force",
-            "stall_detection_times",
-            "stall_thresholds",
-            "stall_hold_currents",
-            "device_info",
-        )
-    }
-    fields.update(overrides)
-    return SimpleNamespace(**fields)
-
-
-def test_o30_descriptor_force_publishes_sensors_and_resultant_topics():
-    class _PassingNode:
-        def create_publisher(self, *_args, **_kwargs):
-            return RecordingStatePublisher()
-
-        def create_lifecycle_publisher(self, *_args, **_kwargs):
-            return RecordingStatePublisher()
-
-    capabilities = get_declared_capabilities("o30", side="right")
-
-    publisher = SnapshotPublisher(_PassingNode(), capabilities).create()
-
-    assert publisher._tactile_sensor_publisher is not None
-    assert publisher._force_resultant_publisher is not None
-    assert publisher._force_publisher is None
-    assert publisher._tactile_publisher is None
-
-    # Swap in recording publishers to observe the force publish path.
-    publisher._tactile_sensor_publisher = RecordingStatePublisher()
-    publisher._force_resultant_publisher = RecordingStatePublisher()
-    # This force-focused test drives a lightweight snapshot, so silence the
-    # unrelated stall path that expects a full HandSnapshot.
-    publisher._stall_publisher = None
-
-    metadata = SampleMeta(
-        sequence=4,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_RESPONSE,
-        within_declared_range=True,
+        == 0
     )
-    snapshot = _empty_snapshot(force=_o30_force_sample(metadata))
+    assert publish(publisher, view, clock_revision=1) == 2
+    assert len(node.publishers["~/joint_states"].messages) == 2
 
-    published = publisher.publish_snapshot(
-        snapshot,
-        ros_now_ns=1,
-        angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
+
+def test_clock_change_marks_cached_fault_diagnostics_stale_until_new_acquisition():
+    from dataclasses import replace
+
+    from linkerbot_hand.api import _readings as native
+    from sample_data import native_meta
+
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    faults = native.FaultSample(
+        (0,) * 6, native_meta(), statuses=(native.O6FaultStatus(0),) * 6
     )
-
-    assert published == 2
-    sensor_messages = publisher._tactile_sensor_publisher.messages
-    resultant_messages = publisher._force_resultant_publisher.messages
-    assert len(sensor_messages) == 1
-    assert len(resultant_messages) == 1
-    assert [item.finger_name for item in sensor_messages[0].sensors] == [
-        "thumb",
-        "index",
-        "middle",
-        "ring",
-        "pinky",
-    ]
-    assert list(resultant_messages[0].normal_force_resultant) == [
-        3.0,
-        6.0,
-        9.0,
-        12.0,
-        15.0,
-    ]
+    view = snapshot(caps, faults=faults)
+    publish(publisher, view)
+    assert publisher.faults_are_current(view, 0)
+    assert not publisher.faults_are_current(view, 1)
+    publish(publisher, view, clock_revision=1)
+    assert not publisher.faults_are_current(view, 1)
+    next_view = snapshot(caps, faults=replace(faults, meta=native_meta(2)))
+    publish(publisher, next_view, clock_revision=1)
+    assert publisher.faults_are_current(next_view, 1)
 
 
-def _o30_fault_sample(metadata: SampleMeta) -> FaultSample:
-    raw = [0] * 20
-    raw[0] = 0x01
-    raw[3] = 0x08
-    raw[7] = 0x40 | 0x80
-    raw[11] = 0x10
-    statuses = tuple(
-        JointFaultStatus(
-            raw=value,
-            hand_layer_stall=bool(value & 0x01),
-            actuator_layer_stall=bool(value & 0x02),
-            over_current=bool(value & 0x04),
-            over_temperature=bool(value & 0x08),
-            actuator_abnormal=bool(value & 0x40),
-            actuator_offline=bool(value & 0x80),
-            reserved_bits=value & 0x30,
-        )
-        for value in raw
+def test_fault_clock_isolation_does_not_depend_on_state_publication():
+    from dataclasses import replace
+
+    from linkerbot_hand.api import _readings as native
+    from sample_data import native_meta
+
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    faults = native.FaultSample(
+        (0,) * 6, native_meta(), statuses=(native.O6FaultStatus(0),) * 6
     )
-    return FaultSample(raw=tuple(raw), statuses=statuses, meta=metadata)
+    view = snapshot(caps, faults=faults)
+    assert not publisher.faults_are_current(view, 1)
+    assert publisher._session is None
+    next_view = snapshot(caps, faults=replace(faults, meta=native_meta(2)))
+    assert publisher.faults_are_current(next_view, 1)
+    assert not publisher.faults_are_current(next_view, 2)
+    empty = snapshot(caps)
+    assert not publisher.faults_are_current(empty, 3)
+    assert publisher.faults_are_current(next_view, 3)
 
 
-class _RecordingNode:
-    def create_publisher(self, *_args, **_kwargs):
-        return RecordingStatePublisher()
+def test_unchanged_tactile_fields_do_not_query_dds_subscriptions_again():
+    caps, force = o30_force()
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    first = snapshot(caps, force=force)
+    publish(publisher, first, capabilities=caps)
 
-    def create_lifecycle_publisher(self, *_args, **_kwargs):
-        return RecordingStatePublisher()
+    def unexpected_query():
+        pytest.fail("unchanged force fields must not query the DDS graph")
 
-
-def test_o30_publishes_decoded_fault_statuses_alongside_raw_faults():
-    """The decoded bits must reach subscribers, not just the raw bytes.
-
-    ``~/state/faults`` keeps carrying the raw vector unchanged; the decoded
-    flags go to a separate topic so the generic HandTelemetry message stays
-    generic.
-    """
-
-    capabilities = get_declared_capabilities("o30", side="right")
-    publisher = SnapshotPublisher(_RecordingNode(), capabilities).create()
-
-    assert publisher._fault_status_publisher is not None
-    fault_telemetry = publisher._telemetry_publishers[TelemetrySemantic.FAULTS]
-    publisher._stall_publisher = None
-
-    metadata = SampleMeta(
-        sequence=7,
-        collected_at=1.0,
-        age_s=0.0,
-        valid=True,
-        stale=False,
-        connection_generation=1,
-        origin=DataOrigin.DEVICE_RESPONSE,
-        within_declared_range=True,
-    )
-    sample = _o30_fault_sample(metadata)
-
-    published = publisher.publish_snapshot(
-        _empty_snapshot(faults=sample),
-        ros_now_ns=1,
-        angle_feedback_policy=AngleFeedbackPolicy.ADAPTIVE,
-    )
-
-    # One raw fault message plus one decoded-status message.
-    assert published == 2
-    assert len(fault_telemetry.messages) == 1
-    assert list(fault_telemetry.messages[0].raw) == [float(v) for v in sample.raw]
-
-    messages = publisher._fault_status_publisher.messages
-    assert len(messages) == 1
-    decoded = messages[0]
-    assert list(decoded.joint_names) == list(capabilities.joint_names)
-    assert len(decoded.statuses) == 20
-    assert [item.raw for item in decoded.statuses] == list(sample.raw)
-    assert decoded.statuses[0].hand_layer_stall
-    assert not decoded.statuses[0].actuator_layer_stall
-    assert decoded.statuses[3].over_temperature
-    assert decoded.statuses[7].actuator_abnormal
-    assert decoded.statuses[7].actuator_offline
-    assert decoded.statuses[11].reserved_bits == 0x10
-    assert not decoded.statuses[1].over_current
+    for name in ("fn", "fns"):
+        node.publishers[
+            f"~/state/force_{name}"
+        ].get_subscription_count = unexpected_query
+    assert publish(publisher, first) == 0
 
 
-@pytest.mark.parametrize(
-    ("model", "side", "decoded"),
-    [
-        ("l6", "right", True),
-        ("o6", "right", True),
-        ("l20lite", "right", True),
-        ("l20", "right", True),
-        ("o30", "right", True),
-        ("l30", None, False),
-        ("o20", "right", False),
-    ],
-)
-def test_fault_status_topic_matches_documented_model_support(model, side, decoded):
-    capabilities = get_declared_capabilities(model, side=side)
+def test_description_reconnect_rejects_inflight_old_snapshots_and_profiles():
+    from dataclasses import replace
 
-    publisher = SnapshotPublisher(_RecordingNode(), capabilities).create()
+    from linkerbot_hand.api._projections import project_snapshot
 
-    assert (publisher._fault_status_publisher is not None) is decoded
+    caps = get_declared_capabilities("O6", side="right")
+    node = Node()
+    publisher = SnapshotPublisher(node, caps).create()
+    from linkerbot_hand.api._readings import AngleSample as NativeAngles
+    from sample_data import native_meta
 
-
-@pytest.mark.parametrize(
-    ("model", "side", "matrix_topic", "descriptor_topics"),
-    [
-        ("l6", "right", True, False),
-        ("o6", "right", True, False),
-        ("l20lite", "right", True, False),
-        ("l20", "right", True, False),
-        ("o20", "right", True, False),
-        ("l30", None, True, False),
-        ("o30", "right", False, True),
-    ],
-)
-def test_force_topics_follow_the_declared_projection(
-    model,
-    side,
-    matrix_topic,
-    descriptor_topics,
-):
-    """Which force topics exist is decided by ``payload_projection`` alone.
-
-    This used to be inferred from ``raw_encoding`` plus the number of ``shape``
-    dimensions. Those two are entangled: O30's descriptor force is also
-    one-dimensional, so the descriptor branch had to run first or O30 would have
-    been treated as a scalar channel.
-    """
-
-    capabilities = get_declared_capabilities(model, side=side)
-
-    publisher = SnapshotPublisher(_RecordingNode(), capabilities).create()
-
-    assert (publisher._tactile_publisher is not None) is matrix_topic
-    assert (publisher._tactile_sensor_publisher is not None) is descriptor_topics
-    assert (publisher._force_resultant_publisher is not None) is descriptor_topics
-    # No model declares a RAW_VECTOR force today, so ``~/state/force`` stays
-    # unused. It is now an explicit projection branch rather than an accident of
-    # the ordering; removing the branch is tracked separately.
-    assert publisher._force_publisher is None
+    old = snapshot(caps, angles=NativeAngles(raw=(1,) * 6, meta=native_meta()))
+    publish(publisher, old, capabilities=caps)
+    assert publisher.publish_description_if_changed(caps, connection_generation=2)
+    descriptions = node.publishers["~/_internal/description"].messages
+    assert descriptions[-1].connection_generation == 2
+    assert publish(publisher, old, capabilities=caps) == 0
+    assert not publisher.publish_description_if_changed(caps, connection_generation=1)
+    publisher.publish_description(caps, connection_generation=1)
+    assert descriptions[-1].connection_generation == 2
+    current = project_snapshot(replace(old._source, connection_generation=2), caps)
+    assert publish(publisher, current, capabilities=caps) == 1
+    assert not publisher.publish_description_if_changed(caps, connection_generation=2)
+    publisher.destroy()

@@ -14,8 +14,8 @@ Models share the same ROS messages and client; endpoints follow device capabilit
 
 ## Capabilities and units
 
-- `capabilities.joints` defines joint order, raw ranges and percent endpoints.
-- `capabilities.commands`, `telemetry` and `operations` define commands, state and management services.
+- `HandCommandClient.joint_names` defines joint order, raw ranges and percent endpoints.
+- driver validation, `telemetry` and `operations` define commands, state and management services.
 - `firmware_unsupported_telemetry` identifies queries rejected by firmware in the current connection.
 - Raw values retain protocol data. Check `raw_unit`, `raw_scale_note` and `unit_confidence` for physical-unit information.
 
@@ -29,7 +29,7 @@ Live current, speed and torque differ from current limits, configured speeds and
 | `command_response` | Last valid device write reply | L6 configured speeds, O6 current limits, L20Lite settings |
 | `command_cache` | Locally dispatched command cache | L30 configured speeds and current limits |
 
-Cache reads preserve original acquisition time and sequence; `success=true` can still mean `stale=true`. Recovery invalidates old-generation caches. Missing samples never cause an automatic write to manufacture readback.
+Cache reads preserve original acquisition time and sequence; `success=true` can still return old data; compare its collection time with the application freshness threshold. Recovery invalidates old-generation caches. Missing samples never cause an automatic write to manufacture readback.
 
 ## L6
 

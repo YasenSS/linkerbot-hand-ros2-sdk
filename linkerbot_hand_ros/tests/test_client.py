@@ -7,9 +7,10 @@ from dataclasses import replace
 
 import pytest
 import rclpy
-from linkerbot_hand import CommandSemantic, get_declared_capabilities
+from linkerbot_hand import CommandSemantic
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand_ros.client import HandCommandClient
-from linkerbot_hand_ros.conversion import capabilities_to_message
+from linkerbot_hand_ros.conversion import device_description_to_message
 from rclpy.node import Node
 
 from linkerbot_hand_msgs.msg import HandCommandStatus, HandCommandStatusBatch
@@ -88,7 +89,7 @@ def client_rig(monkeypatch):
         capabilities,
         identity=replace(capabilities.identity, verified=True),
     )
-    client._update_capabilities(capabilities_to_message(capabilities))
+    client._update_description(device_description_to_message(capabilities))
     try:
         yield client, angle, raw
     finally:
@@ -97,16 +98,14 @@ def client_rig(monkeypatch):
         rclpy.try_shutdown()
 
 
-def test_force_field_capability_is_a_copied_zero_io_view(client_rig):
+def test_private_stream_policy_is_a_copied_zero_io_view(client_rig):
     client, _angle, _raw = client_rig
-    field = client.force_field_capability("fn")
-    assert field.support_known and field.supported
-    assert field.query_channel == "force" and field.shared_fields == ["fn"]
-    field.shared_fields.append("fns")
-    assert client.force_field_capability("fn").shared_fields == ["fn"]
-    assert not client.force_field_capability("fns").supported
-    with pytest.raises(ValueError):
-        client.force_field_capability("FN")
+    stream = client._telemetry("force")
+    assert stream.semantic == "force"
+    stream.channel_names.append("changed")
+    assert "changed" not in client._telemetry("force").channel_names
+    assert not hasattr(client, "force_field_capability")
+    assert not hasattr(client, "telemetry_capability")
 
 
 def test_percent_and_raw_angles_use_one_typed_topic(client_rig):
@@ -142,15 +141,15 @@ def test_client_validates_from_published_capability_not_model_table(client_rig):
         client.set_percent_angles([True, 50, 50, 50, 50, 50])
 
     capabilities = get_declared_capabilities("l6", side="left")
-    published = capabilities_to_message(
+    published = device_description_to_message(
         replace(capabilities, identity=replace(capabilities.identity, verified=True))
     )
     assert any(command.semantic == "torques" for command in published.commands)
     published.commands = [
         command for command in published.commands if command.semantic != "torques"
     ]
-    client._update_capabilities(published)
-    assert published.identity.model == "L6"
+    client._update_description(published)
+    assert published.model == "L6"
     assert not client.is_ready("torques")
     with pytest.raises(RuntimeError, match="does not declare torques"):
         client.set_torques([0] * 6)
@@ -240,8 +239,8 @@ def test_current_and_torque_limit_publications_follow_distinct_capabilities(
 ):
     client, _angle, publishers = client_rig
     capabilities = get_declared_capabilities(model, side="left")
-    client._update_capabilities(
-        capabilities_to_message(
+    client._update_description(
+        device_description_to_message(
             replace(
                 capabilities, identity=replace(capabilities.identity, verified=True)
             )
@@ -258,62 +257,23 @@ def test_current_and_torque_limit_publications_follow_distinct_capabilities(
     assert not hasattr(client, "set_effort_limits")
 
 
-def test_limit_compensation_client_preserves_raw_and_waits_for_ack(client_rig):
-    client, _angle, raw = client_rig
-    assert client.is_ready("limit_compensations")
-    publication = client.set_limit_compensations([0, 1, 2, 3, 4, 255])
-    message = raw["limit_compensations"].messages[-1]
-    assert list(message.raw) == [0, 1, 2, 3, 4, 255]
-    assert message.client_id == publication.client_id
-    assert message.user_sequence == publication.user_sequence
-    assert message.publisher_stamp == publication.publisher_stamp
-    future = client.wait_for_terminal_status_async(publication.user_sequence, 1.0)
-    for stage in (
-        HandCommandStatus.STAGE_DISPATCHED,
-        HandCommandStatus.STAGE_ACKNOWLEDGED,
-    ):
-        client._update_status(
-            HandCommandStatus(
-                client_id=publication.client_id,
-                user_sequence=publication.user_sequence,
-                command_id=1,
-                family="limit_compensation",
-                stage=stage,
-                ack_support=HandCommandStatus.ACK_SUPPORTED,
-            )
-        )
-        client._poll_waits()
-        assert future.done() == (stage == HandCommandStatus.STAGE_ACKNOWLEDGED)
-    assert future.result().stage == HandCommandStatus.STAGE_ACKNOWLEDGED
-
-
 @pytest.mark.parametrize(
-    "values", ([0] * 5, [256] * 6, [-1] * 6, [0.5] * 6, [float("nan")] * 6)
+    "name",
+    (
+        "accelerations",
+        "motion_times",
+        "limit_compensations",
+        "position_kp",
+        "position_kd",
+        "torque_kd",
+    ),
 )
-def test_limit_compensation_client_rejects_invalid_raw(client_rig, values):
+def test_configuration_commands_use_services_not_client_publishers(client_rig, name):
     client, _angle, raw = client_rig
-    with pytest.raises(ValueError):
-        client.set_limit_compensations(values)
-    assert not raw["limit_compensations"].messages
-
-
-def test_limit_compensation_client_rejects_inactive_and_unsupported(client_rig):
-    client, angle, raw = client_rig
-    angle.subscriptions = 0
-    assert not client.is_ready("limit_compensations")
-    with pytest.raises(RuntimeError, match="not active"):
-        client.set_limit_compensations([0] * 6)
-    capability = get_declared_capabilities("o6", side="right")
-    client._update_capabilities(
-        capabilities_to_message(
-            replace(capability, identity=replace(capability.identity, verified=True))
-        )
-    )
-    angle.subscriptions = 1
-    assert not client.is_ready("limit_compensations")
-    with pytest.raises(RuntimeError, match="does not declare limit_compensations"):
-        client.set_limit_compensations([0] * 6)
-    assert not raw["limit_compensations"].messages
+    assert name not in raw
+    assert not hasattr(client, f"set_{name}")
+    with pytest.raises(ValueError, match="command_semantics"):
+        HandCommandClient(client._node, command_semantics=(name,))
 
 
 def test_status_cache_ignores_another_client_with_the_same_sequence(client_rig):
@@ -387,12 +347,12 @@ def test_readiness_requires_capability_and_active_driver(client_rig):
 
 def test_declared_capability_cannot_be_used_before_identity_verification(client_rig):
     client, _angle, _raw = client_rig
-    client._update_capabilities(
-        capabilities_to_message(get_declared_capabilities("l6", side="left"))
+    client._update_description(
+        device_description_to_message(get_declared_capabilities("l6", side="left"))
     )
 
     assert not client.is_ready("angles")
-    with pytest.raises(RuntimeError, match="identity-verified"):
+    with pytest.raises(RuntimeError, match="identity is not verified"):
         client.set_percent_angles([100] * 6)
 
 
@@ -433,7 +393,7 @@ def test_selected_publishers_and_observers_share_existing_subscriptions(client_r
     client = HandCommandClient(
         node,
         command_semantics=("angles",),
-        on_capabilities=caps.append,
+        on_description=caps.append,
         on_status_batch=statuses.append,
     )
     try:
@@ -441,9 +401,9 @@ def test_selected_publishers_and_observers_share_existing_subscriptions(client_r
         assert not client._raw_publishers
         assert client._wait_timer is None
         assert len(client._subscriptions) == 2
-        message = existing._capabilities
-        client._update_capabilities(message)
-        assert caps == [message] and client.model == message.identity.model
+        message = existing._description
+        client._update_description(message)
+        assert caps == [message] and client.model == message.model
         batch = HandCommandStatusBatch(
             statuses=[
                 HandCommandStatus(client_id=client.client_id, user_sequence=1, stage=2)

@@ -47,7 +47,7 @@ ros2 run linkerbot_hand_ros frequency_benchmark \
   --duration 180 --repetitions 3
 ```
 
-30 Hz means 30 complete multi-finger samples per second, not fingers, fields or CAN fragments. The tool selects matrices or descriptors using `payload_projection`. Missing identities or incomplete fields invalidate a sample; explicitly absent sensors may retain identity and empty data.
+30 Hz means 30 complete multi-finger samples per second, not fingers, fields or CAN fragments. The tool subscribes to discovered `force_*` fields, counting each physical query once; it explicitly enables `diagnostics_verbose` for full benchmark counters. Missing identities or incomplete fields invalidate a sample; explicitly absent sensors may retain identity and empty data.
 
 L20Lite `force_hz` requests independent fn and fns transactions, while tactile success counts matrices. For a matrix-only test, manually set `force_fn_hz` and use `--no-configure-driver`. O30 FnS resultants use separate `resultant_cache/resultant_ros` counters. Descriptors without FnS still support tactile benchmarking, without resultant samples.
 
@@ -74,7 +74,7 @@ Use `--angle-values 50 50 50 50 50 50` for an explicit six-joint baseline; the c
 - Complete queries (`completed_reads`), command feedback, policy-counted feedback, SDK cache sequence updates and valid ROS reception rates.
 - FAILED, SUPERSEDED, generation changes and pending/timeout/drop/route-miss/bus-error deltas.
 
-Commands are deduplicated by `(client_id, user_sequence, stage)`. Even a final ACK requires a DISPATCHED transition in `transitions[]` to count as sent. State generation and sequence distinguish new samples. Queries, feedback and reports are separate evidence; `origin` identifies the current source.
+Commands are deduplicated by `(client_id, user_sequence, stage)`. Even a final ACK requires a DISPATCHED transition in `transitions[]` to count as sent. SDK per-channel sequence deltas in verbose diagnostics count cache updates. Public state headers are used only for freshness; ROS callbacks never synthesize SDK sequence numbers. The tool enables `publish_command_history`; set it back to false after testing to return to summary-only publication. Query completions and command-derived feedback are counted separately in SDK diagnostics; public state messages do not carry internal sample metadata.
 
 Default `minimum_ratio=0.9` requires each command stage and angle-feedback/cache/ROS rate to reach 90% of target. Query-only also requires completed-query rate; command-feedback-only requires command-feedback rate; adaptive may combine both. Complete tactile read/cache/ROS rates must each meet the tactile target.
 
@@ -94,3 +94,24 @@ A candidate is stable only after three passing rounds. Testing stops at the firs
 Record driver logs, `/diagnostics`, CPU/RSS, thread/FD counts and `ip -details -statistics link show canX`. Comparisons with raw SocketCAN or Python SDK must use identical requests, reply validation, target updates and duration.
 
 [Back to overview](getting_started.md) · [简体中文](zh/frequency_benchmark.md)
+
+The result's `bus_error_delta` is `null` when the Transport counter is unavailable
+or has reset; that check is unverified. Missing statistics alone do not fail a
+frequency candidate and are never interpreted as zero errors. An observed
+increase or a counter reset during the test is reported as a failure.
+
+Cache rates use real `channel_<name>_sequence` diagnostic counters; query completions,
+command feedback and ROS receptions are measured independently. FnS resolves its real
+query channel from `force_fns_query_channel`, so shared force transactions are not
+added together. Missing counters are N/A. Reconnects and counter resets invalidate
+the round, including resets seen between the endpoints. SDK rates use the actual
+measurement diagnostic timestamps; drain diagnostics do not raise those rates, and
+ROS events after the measurement deadline are excluded.
+
+ROS reception rates use valid messages divided by the complete measurement duration; a short burst cannot hide a long gap.
+
+Each round waits for a new health diagnostic after configuration before taking its counter baseline. Diagnostics must cover the measurement window: boundary offsets allow approximately 1.5 diagnostic periods, and gaps within the window must not exceed approximately 2 periods. Missing coverage makes SDK rates N/A and invalidates the round; drain counters cannot inflate measurement throughput. Tactile observations prefer an available Fn/XYZ matrix field across all sensors, while scalar-only shared force transactions remain observable. Independent FnS freshness uses its actual query channel.
+
+A round must complete the full requested duration. Early ROS shutdown, any disconnected or reconnecting diagnostic, or a connection-generation change invalidates the round and aborts all remaining candidates, including when `--continue-after-failure` is set. Connection checks cover the fresh baseline, measurement and drain intervals; an early exit is never evaluated as a shorter successful test.
+
+Raw state, command and diagnostic observations are released after each round, including evaluation failures. Only the latest diagnostic is retained for establishing the next fresh baseline; aggregate results do not retain previous rounds' event histories.

@@ -1,55 +1,62 @@
 # 消息字段
 
-`linkerbot_hand_msgs` 定义 ROS 消息与服务，不依赖具体手型号。消息包、驱动、GUI 和业务节点须使用相同接口版本构建。
+本版需要配套的精简 SDK 数据契约（`SampleTimestamp`、raw/meta 与 clock 注入），对应 [SDK PR #248](https://gitea.linkerhub.work/linker-bot/linkerbot-hand-python/pulls/248)。仅有相同 Python 包版本号不保证兼容；该 PR 合并前请使用其分支，不能搭配尚未迁移的 SDK main。
 
-## 查询完整定义
+消息包、驱动、Web 和业务节点必须用同一套 ROSIDL 定义构建。3.0 是破坏性消息升级：停止旧节点，在新工作区一起重建三个包及下游消费者，不能混用旧 install。查询完整定义：
 
 ```bash
-ros2 interface show linkerbot_hand_msgs/msg/HandCapabilities
 ros2 interface show linkerbot_hand_msgs/msg/HandJointState
-ros2 interface show linkerbot_hand_msgs/msg/HandCommandStatusBatch
-ros2 interface show linkerbot_hand_msgs/srv/GetRawValues
+ros2 interface show linkerbot_hand_msgs/msg/HandForceField
 ```
 
-端点和 QoS 见 [ROS 2 API](ros_api.md)。
+## 默认状态
 
-## 能力与身份
+角度 `HandJointState` 和实测速度、电流、转矩、温度、电压 `HandStateTelemetry` 依次包含 `header`、`unit`、`raw`。`unit` 为字符串，直接取自 SDK 样本，未知为空字符串，不换算数值。身份话题及 `get_device_info.info` 不带 `meta` 或 `header`。各查询独立，没有新样本就不重发缓存。
 
-`HandCapabilities` 的 `identity` 表示型号、侧别和身份验证；`joints` 给出数组顺序、raw 范围与 percent 映射。`commands`、`telemetry`、`operations` 决定可用接口，`force_fields` 决定当前触觉字段。
+公共采样消息不再携带 `sequence`、`connection_generation`，删除 `HandTelemetry` 与 `SampleMetadata`；转矩、电压订阅改用 `HandStateTelemetry`，与消息包一并重建。逐通道计数和连接隔离继续在内部维护，仿真时刻 0 仍是合法时间。`HandStallProtectionState` 包含 `header`、`detection_times[]`、`thresholds[]`、`hold_currents[]` 以及各数组对应的 `*_unit` 字符串；时间戳取所包含参数最早的采集时间，不支持的 thresholds 为空。查询服务保留已有的扁平数组与 header。
 
-configure 阶段的能力是声明值，activate 后须等待 `identity.verified=true`。固件可选查询降级会重新发布能力；不要一直使用最早收到的副本。身份中的可选字段通过 `has_*` 或 `VersionField.available` 判断，`reported_side` 是设备报告的侧别。
+采集时间直接复制 SDK 的 sec/nanosec，不用发布时间重新推算。启用 use_sim_time 时采集使用节点 ROS 时钟，调度和超时继续使用单调时钟；时钟来源改变或回跳后等待新样本。Web 必须使用与驱动一致的 use_sim_time，跨主机需同步时钟。消费者根据采集时间及通道能力中的 stale_after_s 判定新鲜度，重连后清理旧缓存。
 
-## 状态元数据
+## 设备身份与内部布局
 
-角度、telemetry 和触觉均携带 `SampleMetadata`：
+设备身份只从 `~/device_info` 输出，不在另一棵能力树重复。缺失字符串为空，版本只保留 `text`；必要的数值存在标记保留。
 
-| 字段 | 含义 |
-| --- | --- |
-| `collected_at` | 采集时刻投影到 ROS 时钟 |
-| `sequence` | SDK 样本序号；相同序号的发布可能只是有效性变化 |
-| `age_s`、`stale` | 样本年龄与过期状态 |
-| `valid`、`within_declared_range` | 样本有效与是否在声明范围内 |
-| `connection_generation` | 连接代次；恢复后重新建立基线 |
-| `origin` | 设备查询、主动上报、配置回复、命令反馈或本地命令缓存 |
+删除公共 `~/capabilities` 与 `HandCapabilities`。`HandCommandClient` 和 Web 自动使用紧凑的内部设备描述，保留实际控制范围、关节顺序、触觉布局及连接隔离信息。它是配套组件之间的内部接口，仍可在 ROS 图中看到，不作为用户能力目录。业务可使用 `client.model`、`client.joint_names`、`client.is_ready()`；序列号、版本直接读取 `device_info`。旧能力订阅方需要迁移并与消息包一并重建。
 
-缓存读取保留原采集时间与序号，不能仅用服务成功或消息接收时间判断新鲜度。
+默认角度消息没有关节名称、percent、rad 及逐轴有效位。SDK 可显式调用 `get_angles(timeout=..., formats=("percent",))`；返回同一份 raw 及所请求转换。缺少任一必要映射时明确报不支持，不能填零。ROS 业务可复用 SDK 转换函数及型号转换器，Web 仅在展示时转换百分比。`publish_joint_states:=true` 可在 `~/joint_states` 发布 `sensor_msgs/msg/JointState`。当前按约定将原始值直接放入 `position`（这些型号为 0～255），不是弧度；`header.stamp` 与 `~/state/angles.header.stamp` 的角度采样时间一致，`name`、`velocity`、`effort` 均为空。数组沿用型号关节顺序，不能直接交给要求真实物理角度的消费者。
 
-## 角度与 telemetry
+## 触觉与故障
 
-`HandJointState` 的 `joint_names`、`raw`、`percent`、`physical_rad` 对齐；分别检查 `percent_valid` 和 `physical_rad_valid`。占位零不代表有效角度。
+所有 `state/force_*` 使用 `HandForceField`：`header, rows, cols, units, layout, fields, sensors`。每指只有 `raw`；无效点为 `NaN`，空 `raw` 表示缺失，零值仍是有效读数。
 
-`HandTelemetry` 保留 `semantic`、`channel_names`、`raw`、`raw_unit`、`raw_scale_note`、`unit_confidence`、`device_measured` 和 `device_queried`。`device_queried` 描述通道能力，具体样本来源由 `meta.origin` 判断；配置值不等于实测值。
+删除重复的 tactile、tactile_sensors、normal_force_resultant 和 state/force 话题及六个对应消息类型；迁移到 force_fn、force_fns 或对应语义字段。独立字段更新不会给旧矩阵盖新时间，FnS 不从 Fn 求和伪造。详见[触觉数据](force.md)。
 
-## 命令与状态
+故障仅通过标准 `/diagnostics` 的 `<驱动全名>: faults` 状态发布 SDK 解码结果，保留故障代码及中文含义；没有样本或过期为 STALE，未知故障不能当成正常。删除旧 faults/fault_statuses 自定义状态话题与消息。采集仍由 faults_hz 控制，diagnostic_rate_hz 控制诊断发布。诊断独立读取 SDK 最新缓存，不产生设备查询；`publish_rate_hz=0` 暂停状态发布时，故障诊断仍继续更新。
 
-`HandJointCommand` 使用 `representation=1`（percent）或 `2`（raw）；其他逐轴命令使用 `HandRawCommand.raw`。所有话题命令用非零 `client_id` 与 `user_sequence` 关联。
+## 命令摘要
 
-`HandCommandStatusBatch.statuses[]` 中每项保留命令键、驱动接收时刻和 `transitions[]` 完整历史。遍历整个 batch，按两个 ID 匹配；`ACKNOWLEDGED` 不代表机械到位。服务写入按返回的 `command_id` 关联，见[业务节点集成](business_integration.md)。
-
-## 故障与触觉
-
-`HandJointFaultStatus` 保留 raw 字节、`supported_flags`、保留位和解释。仅支持的标记有定义；不支持的标记为 false 不能证明设备正常。L6 的 MCU/电机温度、过载和相电流标记独立，L20 的通信、自检、软锁、堵转和转子锁独立。
-
-触觉使用 `HandTactileState`（点阵）、`HandTactileSensorState`（descriptor）和 `HandForceField`（具名字段）。缺失传感器保留身份与空数组；不要补零或自行求和生成 FnS。完整布局见[触觉数据](force.md)。
+命令仍用 client_id/user_sequence 或服务返回的 command_id 关联，保留 stage、sent_frames 和错误。transitions 默认空；显式设置 `publish_command_history=true` 后生成诊断历史，测频工具自动启用。接受、派发、ACK 均不代表机械到位。
 
 [返回总览](getting_started.md) · [English](../messages.md)
+
+## 配置接口
+
+九类配置状态话题删除，使用已有 `GetRawValues` 服务读取；六类配置命令话题及其
+`HandCommandClient` 配置发布方法统一迁到 `SetRawValues` 服务。实时 raw 与触觉消息结构
+不变，完整替代关系见 [API 迁移](ros_api.md#配置接口迁移)。保留的 `state/stall_protection`
+是保护参数快照，不是故障事件；使用可靠锁存、深度 1，方便晚订阅者获取最近有效回显。
+使用时仍检查原采集时间和连接代次，不能把历史快照当作本次连接的硬件回读。
+
+## 当前接口升级
+
+在加载 ROS Jazzy underlay 后，使用同一版本源码重新构建消息包、驱动、GUI 及外部订阅者，再加载统一工作区的 `install/setup.bash`；不要混用旧 overlay。回退也要整套回退源代码及构建产物。新版实时消息使用原采集时间，但不再携带序号或连接代次，无法仅凭消息识别所有重连前迟到样本。
+
+`ForceSensorValue` 已删除 `online`，仅保留 `raw`。消息定义改变后，需要在同一版本下重新构建消息包、驱动、Web 和下游订阅端；不混用新旧生成类型。查询失败仍走已有错误和诊断，不增加部分成功机制。
+
+## SDK 单位透传
+
+普通数值状态的 `unit` 从 SDK 样本复制；`GetRawValues` 响应也返回 `unit`。堵转快照和 `GetStallProtection` 响应使用 `detection_times_unit`、`thresholds_unit`、`hold_currents_unit` 分别说明各数组单位。
+
+高频 `HandForceField.units[i]` 对应 `sensors[i]`，字段位置紧邻 `rows/cols`。低频 `get_sensor_info` 中每个传感器的 `units[j]` 对应 `fields[j]`。未知项保留空字符串，不压缩数组；ROS 与 Web 不按手型或字段名称猜测单位。
+
+本轮先定义字段并沿用 SDK 已有单位，后续再补各型号的单位与标度。`unit` 从 uint8 改为 string，且消息和服务新增字段，必须一起重建消息包、驱动、Web 与下游节点。

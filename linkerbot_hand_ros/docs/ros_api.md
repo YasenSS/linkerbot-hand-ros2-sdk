@@ -1,7 +1,7 @@
 # ROS 2 API Reference
 
 The driver exposes the latest Hand SDK `main` contract through typed interfaces. Topic
-arrays always follow channel names published in `~/capabilities`; there is no
+arrays follow the model joint order or `HandCommandClient.joint_names`; there is no
 ROS model table.
 
 ## Lifecycle
@@ -31,13 +31,9 @@ before activation; failures trigger reverse-order cleanup. ROS namespaces do not
 | --- | --- | --- |
 | `~/command/angles` | `linkerbot_hand_msgs/msg/HandJointCommand` | Percent or protocol-raw angle target |
 | `~/command/speeds` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw configured speed |
-| `~/command/accelerations` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw configured acceleration |
 | `~/command/current_limits` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw current limit |
 | `~/command/torques_limits` | `linkerbot_hand_msgs/msg/HandRawCommand` | Raw torque limits on supported models |
-| `~/command/torques` | `linkerbot_hand_msgs/msg/HandRawCommand` | Capability-declared raw torque output/mode; currently L6, not calibrated N·m |
-| `~/command/motion_times` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw motion-time setting |
-| `~/command/limit_compensations` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-raw per-joint limit compensation; currently L6 |
-| `~/command/position_kp`, `~/command/position_kd`, `~/command/torque_kd` | `linkerbot_hand_msgs/msg/HandRawCommand` | L6 raw per-joint control gains |
+| `~/command/torques` | `linkerbot_hand_msgs/msg/HandRawCommand` | Protocol-supported raw torque/output; meaning depends on the model, not uniformly calibrated N·m |
 | `~/command/status` | `linkerbot_hand_msgs/msg/HandCommandStatusBatch` | Bounded batch of changed SDK command histories |
 
 Continuous command topics use best-effort, depth-one QoS. The active driver subscribes only to supported commands. `ACCEPTED` means admitted to the SDK;
@@ -46,8 +42,9 @@ device-protocol ACK. None of these means mechanical arrival.
 
 Each command carries a non-zero `client_id`, a client-local `user_sequence`,
 and `publisher_stamp`. Every `HandCommandStatusBatch.statuses[]` entry echoes
-that composite key and adds `driver_received_stamp` plus the complete SDK
-transition history. Clients must iterate every entry and match both ID fields;
+that composite key and adds `driver_received_stamp`. `transitions[]` is empty by default;
+`publish_command_history=true` enables full SDK history, and the benchmark enables it automatically.
+Clients must iterate every entry and match both ID fields;
 a final `ACKNOWLEDGED` status does not replace the explicit `DISPATCHED`
 transition when measuring actual sends.
 
@@ -70,9 +67,7 @@ A valid write reply can contain the previous output/mode values. ACK confirms
 the exchange, not equality with the target. `~/state/torques` retains the actual
 reply, and `torques_hz` controls fresh SDK polling. The SDK's `get_torques()` can
 also query a fresh sample; no ROS `~/get_torques` service is exposed. L6 samples
-retain `raw_unit="count"`, `device_measured=false`, `device_queried=true` and
-`ORIGIN_DEVICE_CONFIG_RESPONSE`: `device_queried` describes the channel's query
-capability, while `meta.origin` describes this sample. The output/mode readback
+use header/unit/raw. Raw value semantics are documented in the model protocol guide. The output/mode readback
 is not measured physical torque. Current limits (`0x02`) and live current
 (`0x36`) remain separate channels.
 
@@ -80,62 +75,45 @@ is not measured physical torque. Current limits (`0x02`) and live current
 
 | Topic | Type | Meaning |
 | --- | --- | --- |
-| `~/capabilities` | `HandCapabilities` | Declared, then verified capability metadata |
 | `~/device_info` | `HandDeviceInfo` | Cached verified identity and version fields |
-| `~/state/angles` | `HandJointState` | Raw, percent, and optional radians from one sample |
-| `~/state/<semantic>` | `HandTelemetry` | Protocol-raw typed telemetry/configuration sample |
-| `~/state/force` | `HandTelemetry` | Raw-vector projection when declared; no current model uses it |
-| `~/state/tactile` | `HandTactileState` | One complete multi-finger tactile transaction |
-| `~/state/tactile_sensors` | `HandTactileSensorState` | Complete descriptor tactile sample, including absent sensor identities |
-| `~/state/normal_force_resultant` | `HandNormalForceResultant` | Five scalar FnS values derived from the same descriptor sample, when available |
-| `~/state/stall_protection` | `HandStallProtectionState` | Three independent raw stall settings |
+| `~/state/angles` | `HandJointState` | Raw values and acquisition metadata |
+| `~/joint_states` | `sensor_msgs/msg/JointState` | Optional raw position and acquisition timestamp; name/velocity/effort empty. Enabled with `publish_joint_states:=true`; position is not radians |
+| `~/state/measured_speeds`, `currents`, `torques`, `temperatures`, `voltages` | `HandStateTelemetry` | `header`, `unit`, `raw` |
+| `~/state/stall_protection` | `HandStallProtectionState` | Flat raw stall settings with their oldest acquisition timestamp |
 | `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | Zero-I/O SDK health and transport metrics |
 
 Tactile fields use `HandForceField` on `~/state/force_fn`, `force_fns`, `force_ft`,
-`force_fts`, `force_fd`, `force_fds` and `force_px`. Projection selection, descriptor
-metadata and sampling rates are documented in [tactile fields](force.md).
+All `state/force_*` topics use `HandForceField`: `header, rows, cols, units, layout, fields, sensors`. Each sensor contains only `raw`. Invalid points are NaN, an empty raw array means the field is missing, and zero remains a valid reading.
 
 <a id="o30-tashan_gather-scalar-fields"></a>
 O30 TASHAN_GATHER exposes fn/ft/fd/px per-finger scalars; see the
 [layout and validity rules](force.md#o30-tashangather).
 
-Device info and identity capabilities include adapter/control/bootloader versions,
+Device info includes adapter/control/bootloader versions,
 protocol name/version, supply range, MCU UID, build time, supported interfaces and
-reported side. Optional values carry presence flags (or VersionField.available);
+reported side. Missing strings are empty, and version fields retain only `text`;
 reported side is distinct from the configured/resolved side.
 
-`<semantic>` can be `measured_speeds`, `configured_speeds`,
-`configured_accelerations`, `currents`, `current_limits`, `torques_limits`,
-`torques`, `temperatures`, `faults`, `voltages`, `motion_times`,
-`limit_compensations`, `position_kp`, `position_kd`, or `torque_kd`, depending on
-verified capability. A state message is published only when its SDK sequence or
-validity signature changes.
+`<semantic>` is one of `measured_speeds`, `currents`, `torques`,
+`temperatures` or `voltages`, depending on the model. Configured speeds,
+accelerations, current/torque limits, motion times, limit compensation and gains
+are read only through their `get_*` services; they have no `state/*` topics.
+A state message is published only when its SDK connection generation or
+acquisition sequence changes.
 
-When an optional query is rejected by the connected firmware, the SDK retains
-the declared protocol metadata and adds its semantic to
-`HandCapabilities.firmware_unsupported_telemetry`. The driver republishes that
-runtime change with transient-local durability; consumers should treat the
-latest capability message as authoritative for the current connection
-generation.
+An explicit firmware rejection remains an unsupported-operation error. Repeated communication failures only pause that polling channel; active reads or reapplying rates allow retry. Timeouts do not establish device support.
 
-Every state carries collection time, sequence, age, validity, staleness,
-connection generation, origin, and range status. Protocol raw values are not
-converted to RPM, mA, N.m, or other physical units by ROS.
-`ORIGIN_DEVICE_COMMAND_FEEDBACK` identifies verified current state returned by
-a command; it is neither a target echo nor a command acknowledgement.
+Stamped state carries acquisition time and raw readings. Sequence and connection generation stay internal. Model documents and private paired-client metadata describe names, units and layouts. See the [message migration reference](messages.md).
 
-The decoded `~/state/fault_statuses` topic preserves the SDK's model-specific
-flags, raw byte, reserved bits and explanations. Only names in `supported_flags`
-have a defined meaning; other false values do not mean the device is healthy.
-L6 keeps MCU/motor temperatures, both overload flags and A/C/B phase currents
-separate. L20 keeps motor communication, self-test, soft lock, stall and rotor
-lock separate. See the [message field reference](messages.md).
-Build messages and all consumers from consistent `main` interface definitions.
+Decoded faults use only standard /diagnostics, named `<driver full name>: faults`; unknown or stale fault samples cannot prove healthy operation. Old custom fault topics are removed.
 
 ## Services
 
 | Service | Type | Result semantics |
 | --- | --- | --- |
+| `~/get_sensor_info` | `GetSensorInfo` | Static sensor type, occupancy and fields; reuse the session cache |
+| `~/can_configuration` | `ConfigureCAN` | Read, switch mode/BRS, or explicitly save communication configuration |
+| `~/set_accelerations`, `~/set_motion_times` | `SetRawValues` | Asynchronous configuration admission; final result on command status |
 | `~/get_device_info` | `GetDeviceInfo` | Admin worker performs one fresh identity transaction |
 | `~/get_stall_protection` | `GetStallProtection` | Freshly reads supported stall settings; O30 omits the unsupported threshold |
 | `~/get_configured_speeds` | `GetRawValues` | Configured speeds; device query, write response or command cache according to capability |
@@ -146,9 +124,9 @@ Build messages and all consumers from consistent `main` interface definitions.
 | `~/set_stall_detection_times` | `SetRawValues` | Asynchronous raw configuration acceptance |
 | `~/set_stall_thresholds` | `SetRawValues` | Asynchronous raw configuration acceptance |
 | `~/set_stall_hold_currents` | `SetRawValues` | Asynchronous raw configuration acceptance |
-| `~/get_limit_compensations` | `GetRawValues` | Fresh raw limit configuration with units and sample metadata |
+| `~/get_limit_compensations` | `GetRawValues` | Fresh raw limit configuration |
 | `~/set_limit_compensations` | `SetRawValues` | Asynchronous FIFO admission; reports queue-full rejection |
-| `~/get_position_kp`, `~/get_position_kd`, `~/get_torque_kd` | `GetRawValues` | Fresh L6 raw gain values, units and sample metadata |
+| `~/get_position_kp`, `~/get_position_kd`, `~/get_torque_kd` | `GetRawValues` | Fresh L6 raw gain values |
 | `~/set_position_kp`, `~/set_position_kd`, `~/set_torque_kd` | `SetRawValues` | L6 gain FIFO admission; protocol completion is reported asynchronously |
 | `~/save_parameters` | `SubmitCommand` | Capability-gated non-volatile save; observe command status for protocol ACK |
 | `~/clear_faults` | `SubmitCommand` | Asynchronous discrete command acceptance |
@@ -165,7 +143,7 @@ Active reads run in one separate bounded admin worker. Control callbacks and
 state publishers never wait for these transactions. Services return stable
 `error_code` fields; clients must not parse error text.
 
-Diagnostics expose each channel's requested and achieved rate, completed read
+Detailed diagnostics (`diagnostics_verbose=true`) expose each channel's requested and achieved rate, completed read
 transactions, command-feedback samples, policy-counted feedback samples,
 feedback policy, deadlines, timeouts, and cached data age. These counters let
 benchmarks distinguish active angle queries from verified command feedback.
@@ -174,8 +152,8 @@ Examples: [commands and Python](examples.md).
 
 ## L6 Control Gains
 
-`position_kp`, `position_kd` and `torque_kd` provide command topics, reliable setter
-services, query services and cached state. See [L6 model features](models.md#l6) for
+`position_kp`, `position_kd` and `torque_kd` provide reliable setter and query
+services only. See [L6 model features](models.md#l6) for
 ranges and raw semantics. Setters report FIFO admission, not protocol completion;
 there is no gain polling parameter or implicit mode change/save.
 
@@ -183,7 +161,7 @@ there is no gain polling parameter or implicit mode change/save.
 
 `GetRawValues` endpoints are created during configure from telemetry capabilities and called
 while active. Command support alone does not imply a readable channel. Service queries update
-SDK caches and normal state publication; subscribing to a topic does not query the device,
+SDK caches and return the sample in the response, without a duplicate configuration state topic; subscribing to a topic does not query the device,
 enable polling or send configuration writes.
 
 | `read_mode` | Behavior | Examples |
@@ -192,16 +170,19 @@ enable polling or send configuration writes.
 | `command_response` | Read the last valid device write reply without I/O | L6 configured speeds, O6 current limits, L20Lite settings |
 | `command_cache` | Read the last valid locally dispatched command without device confirmation | L30 configured speeds/current limits |
 
-Check `success`, then `state.meta`, raw units, scale notes and confidence. Cache reads retain
-original sequence and collection time and can succeed with `stale=true`. `device_queried`
-describes channel capability; `meta.origin` identifies the particular sample. No physical-unit
-conversion is performed. Use structured fields rather than response message text.
+Check `success`, then read the top-level `raw` array. `header.stamp` is the original
+sample acquisition time, including for cache reads. `GetStallProtection` returns
+top-level `detection_times`, `thresholds` and `hold_currents` arrays; its timestamp is
+that of the oldest included sample. Unsupported `thresholds` is empty and does not
+contribute to the timestamp. `frame_id` is empty; failed responses have a zero timestamp. The response `message` describes
+whether I/O occurred; use `error_code` for error handling. No physical-unit conversion
+is performed.
 
 Current and torque interfaces remain independent:
 
 - Live current uses `current_hz` and `state/currents`; it does not populate or replace current limits.
 - O6 `get_current_limits` retains complete write replies, whose values may differ from the target.
-  They use `ORIGIN_DEVICE_CONFIG_RESPONSE`, `device_measured=false`, `device_queried=false`.
+  These are write-response cache reads, not measured current or active limit queries.
   A later failed write in the same generation leaves the previous valid reply readable, without
   confirming the failed target. Recovery invalidates it until another complete write reply.
 - L20 has no limit readback. L20Lite speed/current-limit commands require both valid write replies
@@ -211,7 +192,8 @@ Current and torque interfaces remain independent:
 - L6 `command/torques` selects output/mode as described above.
 
 See [model features](models.md) for each model's supported settings and operations.
-L20Lite stall protection has three setters and confirmed write-response state, but no
+L20Lite stall protection has three setters and a reliable transient-local
+`state/stall_protection` configuration snapshot for late subscribers, but no
 `get_stall_protection`; `hold_current` is the common post-stall current field.
 
 | Failure | Result |
@@ -228,8 +210,9 @@ L20Lite stall protection has three setters and confirmed write-response state, b
 ## L6 Limit Compensation
 
 `limit_compensations` uses six 0..255 raw counts, with unknown physical scale/direction.
-Use the command topic/client setter or reliable `set_limit_compensations` service;
-`get_limit_compensations` performs an active query. State is configuration, not measured angles.
+Use the reliable `set_limit_compensations` service;
+`get_limit_compensations` performs an active query and returns configuration, not measured angles.
+There is no compensation command topic or configuration state topic.
 An exact six-byte echo is required for ACK; no implicit save is performed.
 See [L6 features](models.md#l6) and [service semantics](#services).
 
@@ -239,17 +222,63 @@ See [L6 features](models.md#l6) and [service semantics](#services).
 | --- | --- | --- | --- |
 | Commands and state | Best effort | Volatile | 1 |
 | Command status | Reliable | Volatile | 32 |
-| Capabilities and identity | Reliable | Transient local | 1 |
+| Identity, private description and stall configuration snapshot | Reliable | Transient local | 1 |
 
 Use compatible subscription QoS (for CLI state reads, `--qos-reliability best_effort`
 can make the choice explicit). `~/` is relative to the driver node, normally `/linkerbot_hand`.
-State is emitted when sequence or validity metadata changes; repeated sequences can describe
-age/stale changes and do not count as new samples. Disabled polling does not erase existing cache
+Each acquisition sequence is emitted once per connection generation. Consumers and diagnostics
+calculate age/staleness; aging a cached sample does not republish it. Disabled polling does not erase existing cache
 or prevent command feedback. `publish_rate_hz=0` pauses ROS state publication.
 
 SDK cache changes wake a dedicated publisher; the production ROS process uses a
-`MultiThreadedExecutor`. Capabilities are refreshed from SDK memory, without device queries.
+`MultiThreadedExecutor`. The private description is refreshed from SDK memory, without device queries.
 For control-loop readiness, status correlation and waiting rules, use
 [application integration](business_integration.md) and [client waits](client_waits.md).
 
 [Back to overview](getting_started.md) · [简体中文](zh/ros_api.md)
+
+Polling channels expose `channel_<name>_paused`. Three consecutive automatic
+read failures pause only that channel, preserving its requested rate and original
+error. A successful explicit read or reapplying the same polling plan resumes it.
+Web diagnostics show the pause; applying query frequencies again retries it.
+`transport_bus_errors` uses the Transport cache of the kernel interface counter,
+refreshed about once per second on SocketCAN. It may reset with the interface.
+MiniCANFD and backends without an equivalent source report `none`; Web displays
+an unavailable metric rather than zero. Unknown software errors use `internal`
+and retain their cause.
+
+`~/get_sensor_info` (`GetSensorInfo`) returns cached static sensor type, occupancy and fields without live force acquisition; see [force](force.md). `diagnostics_verbose=false` selects concise diagnostics; full counters require true.
+
+## Configuration migration
+
+Configuration setters use services exclusively. `accelerations`, `motion_times`,
+`limit_compensations`, `position_kp`, `position_kd` and `torque_kd` no longer have
+`command/*` topics or publishing methods on `HandCommandClient`. Use the corresponding
+`set_*` service (`SetRawValues`). This is an intentional client API change; a service
+response is not a `CommandPublication` and must not be passed to the client's
+`wait_for_terminal_status(user_sequence)`.
+
+The nine configuration `state/*` topics are removed. Read their values through
+`get_configured_speeds`, `get_configured_accelerations`, `get_current_limits`,
+`get_torques_limits`, `get_motion_times`, `get_limit_compensations`,
+`get_position_kp`, `get_position_kd` and `get_torque_kd`. Only supported services exist.
+Raw angle control, measured telemetry and tactile subscriptions are unchanged.
+
+Subscribe to `command/status` before submitting a service command and retain bounded
+recent statuses so a fast completion arriving before the service response is not lost.
+Match the returned `command_id`, with `client_id=0`; `accepted` is admission only.
+Configuration writes do not implicitly save Flash. See [client waits](client_waits.md).
+
+Configuration setters and discrete command services share the mutually exclusive
+lifecycle callback group: submission and status registration finish before
+deactivation can begin. New requests while inactive return `device_not_ready`.
+This orders ROS admission; it does not imply device execution or mechanical
+completion. Blocking reads and recovery retain a separate callback group.
+
+## SDK unit passthrough
+
+Numeric state `unit` is copied from the SDK; `GetRawValues` responses also return it. Stall snapshots and `GetStallProtection` responses carry `detection_times_unit`, `thresholds_unit` and `hold_currents_unit`.
+
+High-rate `HandForceField.units[i]` corresponds to `sensors[i]`, beside `rows/cols`. Low-rate sensor information uses `units[j]` for `fields[j]`. Unknown entries remain empty strings without shifting slots. ROS and Web do not infer physical units.
+
+This change connects the fields using existing SDK metadata only; model units and scales will be completed later. The uint8-to-string change and added message/service fields require rebuilding messages, driver, Web and downstream nodes together.

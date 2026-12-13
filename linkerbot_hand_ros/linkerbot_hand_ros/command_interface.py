@@ -15,13 +15,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from builtin_interfaces.msg import Time
-from linkerbot_hand import (
-    CommandHandle,
-    CommandSemantic,
-    DeviceCapabilities,
-    HandDevice,
-    LifecycleError,
-)
+from linkerbot_hand import CommandHandle, CommandSemantic, HandDevice, LifecycleError
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from rclpy.lifecycle import LifecycleNode
 
 from linkerbot_hand_msgs.msg import (
@@ -46,15 +41,9 @@ from .qos import (
 
 _RAW_COMMANDS = (
     CommandSemantic.SPEEDS,
-    CommandSemantic.ACCELERATIONS,
     CommandSemantic.CURRENT_LIMITS,
     CommandSemantic.TORQUES_LIMITS,
     CommandSemantic.TORQUES,
-    CommandSemantic.MOTION_TIMES,
-    CommandSemantic.LIMIT_COMPENSATIONS,
-    CommandSemantic.POSITION_KP,
-    CommandSemantic.POSITION_KD,
-    CommandSemantic.TORQUE_KD,
 )
 _STATUS_BATCH_CAPACITY = 512
 
@@ -228,6 +217,9 @@ class CommandInterface:
         monotonic_now = time.monotonic()
         converted: list[tuple[int, _TrackedCommand, HandCommandStatus, int]] = []
         for command_id, tracked in changed:
+            # Observe progress independently of optional serialized history.
+            # A later transition during conversion is retried on the next tick.
+            transition_count = len(tracked.handle.history)
             try:
                 message = self._message(
                     tracked,
@@ -237,7 +229,7 @@ class CommandInterface:
             except Exception as error:
                 self._report_status_error(error)
                 continue
-            converted.append((command_id, tracked, message, len(message.transitions)))
+            converted.append((command_id, tracked, message, transition_count))
         if not converted:
             return 0
 
@@ -331,6 +323,7 @@ class CommandInterface:
             driver_received_at=tracked.driver_received_at,
             monotonic_now=monotonic_now,
             ros_now_ns=ros_now_ns,
+            include_history=self._node.get_parameter("publish_command_history").value,
         )
 
     def _make_room(self) -> int | None:

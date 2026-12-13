@@ -1,7 +1,4 @@
-string[] joint_names
+std_msgs/Header header
+# SDK unit of raw; empty means unknown.
+string unit
 float64[] raw
-float64[] percent
-bool[] percent_valid
-float64[] physical_rad
-bool[] physical_rad_valid
-SampleMetadata meta

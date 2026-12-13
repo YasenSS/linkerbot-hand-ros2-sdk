@@ -159,11 +159,11 @@ export default function ModelView({ device, regions, minimum, maximum, heat }: {
       if (robot && current !== applied) {
         applied = current;
         const angles = current.device.streams.angles;
-        const pose = JSON.stringify([angles?.data.raw, angles?.data.percent, angles?.data.percent_valid, angles?.data.meta.valid, angles?.stale, angles?.data.meta.origin, current.device.epoch, current.device.model.binding]);
-        if (pose !== previousPose && angles?.data.meta.valid && !angles.stale && [1, 2, 3, 4].includes(angles.data.meta.origin)) {
+        const pose = JSON.stringify([angles?.data.raw, angles?.stale, current.device.epoch, current.device.model.binding]);
+        if (pose !== previousPose && angles && BigInt(angles.data.meta.sequence) > 0n && !angles.stale) {
           dirty = true;
           for (const binding of current.device.model.binding || []) {
-            const angle = modelJointAngle(binding, angles.data);
+            const angle = modelJointAngle(binding, angles.data, current.device.description?.joints);
             if (angle !== undefined) robot.setJointValue(binding.joint, angle);
           }
         }
@@ -178,7 +178,7 @@ export default function ModelView({ device, regions, minimum, maximum, heat }: {
           if (current.heat) for (const region of current.regions) {
             const pad = pads.get(region.finger);
             if (pad && paintPad(pad, region, current.minimum, current.maximum)) continue;
-            if (current.device.capabilities?.identity.model.toUpperCase() === 'O6') continue;
+            if (current.device.description?.model.toUpperCase() === 'O6') continue;
             const peak = regionPeak(region);
             for (const material of regionMaterials.get(region.finger) || []) {
               if ('color' in material && material.color instanceof THREE.Color) material.color.set(color(peak, current.minimum, current.maximum));

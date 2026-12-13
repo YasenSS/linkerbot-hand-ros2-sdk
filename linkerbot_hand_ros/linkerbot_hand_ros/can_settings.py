@@ -3,12 +3,8 @@
 import logging
 from dataclasses import replace
 
-from linkerbot_hand import (
-    CommandStage,
-    HandDevice,
-    TransportKind,
-    get_declared_capabilities,
-)
+from linkerbot_hand import CommandStage, HandDevice, TransportKind
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 
 from .transport_config import SocketCANConfiguration, VendorCANFDConfiguration
 from .transport_factory import create_hand_device
@@ -16,8 +12,10 @@ from .transport_factory import create_hand_device
 _LOGGER = logging.getLogger(__name__)
 
 
-def configure_can(device, configuration, channel, request, response, adopt):
-    caps = device.get_capabilities()
+def configure_can(
+    device, configuration, channel, request, response, adopt, *, clock=None
+):
+    caps = device._get_profile()
     if not caps.operations.read_can_configuration:
         raise ValueError("该设备不支持读取 CAN 配置")
     wire = caps.transport.kind.value
@@ -36,7 +34,7 @@ def configure_can(device, configuration, channel, request, response, adopt):
     vendor = isinstance(configuration.transport, VendorCANFDConfiguration)
     response.can_switch_mode = (
         socket is not None or vendor or {"can", "can_fd"} <= recipes.keys()
-    ) and caps.model in ("O6", "O30")
+    ) and caps.model in ("L6", "O6", "O30")
     response.active_mode, response.mode, response.brs = wire, current, before.brs
     if request.action == "read":
         return
@@ -54,7 +52,7 @@ def configure_can(device, configuration, channel, request, response, adopt):
     expected = replace(before, interface_type=2 if mode == "can_fd" else 1, brs=brs)
 
     def verify(hand, active):
-        if hand.get_capabilities().identity.serial_number != serial:
+        if hand._get_profile().identity.serial_number != serial:
             raise RuntimeError("重新连接后设备序列号不匹配")
         if hand.get_can_configuration() != expected:
             raise RuntimeError("设备回读与目标配置不符")
@@ -82,6 +80,7 @@ def configure_can(device, configuration, channel, request, response, adopt):
         )
         if mode in recipes:
             alternate = HandDevice(
+                clock=clock,
                 model=caps.model,
                 side=caps.side.value,
                 protocol="hop",
@@ -107,7 +106,8 @@ def configure_can(device, configuration, channel, request, response, adopt):
                     if socket
                     else configuration.transport,
                     device_config=config,
-                )
+                ),
+                clock=clock,
             )
     device.stop_polling()
     try:

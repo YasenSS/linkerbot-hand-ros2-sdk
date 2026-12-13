@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 import rclpy
 from linkerbot_hand import HandDevice, HandSide, ValidationError
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.discovery import DiscoveryCandidate, DiscoveryStatus
 from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.exceptions import InvalidHandle
@@ -26,6 +27,7 @@ from linkerbot_hand_msgs.srv import ConfigureCAN
 
 from .angle_echo_test import AngleEchoTest
 from .can_settings import configure_can
+from .collection_clock import CollectionClock
 from .discovery_diagnostics import candidate_context, exception_details
 from .driver_config import (
     DriverConfiguration,
@@ -43,7 +45,7 @@ DeviceFactory = Callable[[DriverConfiguration], HandDevice]
 # control group shared by transitions and commands, plus the management,
 # capability and diagnostic groups. A management service occupies its own group
 # while the SDK answers, so every other group needs a thread of its own.
-CALLBACK_GROUPS_PER_HAND = 4
+CALLBACK_GROUPS_PER_HAND = 3
 
 
 class LinkerbotHandNode(LifecycleNode):
@@ -64,10 +66,25 @@ class LinkerbotHandNode(LifecycleNode):
         super().__init__("linkerbot_hand", **kwargs)
         self._parameter_lock = threading.RLock()
         self._angle_echo = AngleEchoTest()
+        self._collection_clock = CollectionClock(
+            self.get_clock(), self._angle_echo.cancel
+        )
         self._parameter_update_in_progress = False
         self._parameter_fault: str | None = None
         self._discovered_capabilities = (
-            None if discovery_candidate is None else discovery_candidate.capabilities
+            None
+            if discovery_candidate is None
+            else get_declared_capabilities(
+                discovery_candidate.model,
+                side=None
+                if discovery_candidate.side is HandSide.NOT_APPLICABLE
+                else discovery_candidate.side,
+                protocol="hop"
+                if discovery_candidate.address.scheme
+                in {"hop_endpoint", "o30_hop_endpoint"}
+                else "legacy",
+                transport_kind=discovery_candidate.wire_protocol,
+            )
         )
         self._discovery_location = (
             None
@@ -76,7 +93,7 @@ class LinkerbotHandNode(LifecycleNode):
         )
         identity_defaults = {}
         if discovery_candidate is not None:
-            capabilities = discovery_candidate.capabilities
+            capabilities = self._discovered_capabilities
             identity_defaults = {
                 "protocol": capabilities.protocol.value,
                 "hop_transport": (
@@ -117,11 +134,13 @@ class LinkerbotHandNode(LifecycleNode):
         elif discovery_candidate is not None:
             self._device_factory = lambda configuration: (
                 discovery_candidate.create_hand_device(
-                    config=configuration.device_config
+                    config=configuration.device_config, clock=self._collection_clock
                 )
             )
         else:
-            self._device_factory = create_hand_device
+            self._device_factory = lambda configuration: create_hand_device(
+                configuration, clock=self._collection_clock
+            )
         self._configuration: DriverConfiguration | None = None
         self._device: HandDevice | None = None
         self._interfaces: DriverInterfaces | None = None
@@ -165,9 +184,7 @@ class LinkerbotHandNode(LifecycleNode):
             result = super().on_configure(state)
             if result != TransitionCallbackReturn.SUCCESS:
                 raise RuntimeError("managed ROS entity configuration failed")
-            self._interfaces.publish_capabilities(
-                self._require_device().get_capabilities()
-            )
+            self._interfaces.publish_description(self._require_device()._get_profile())
             self.get_logger().info(
                 f"configured model={configuration.model}; device remains disconnected"
             )
@@ -192,6 +209,7 @@ class LinkerbotHandNode(LifecycleNode):
                 request,
                 response,
                 self._adopt_can_device,
+                clock=self._collection_clock,
             )
             response.success = True
         except Exception as error:
@@ -199,7 +217,7 @@ class LinkerbotHandNode(LifecycleNode):
         return response
 
     def _adopt_can_device(self, device, config):
-        caps = device.get_capabilities()
+        caps = device._get_profile()
         configuration = replace(
             self._configuration, device_config=config, declared_capabilities=caps
         )
@@ -229,7 +247,7 @@ class LinkerbotHandNode(LifecycleNode):
             if self.get_parameter("angle_echo_test").value:
                 raise RuntimeError("收发测试须在驱动激活后手动开启")
             device.open()
-            capabilities = device.get_capabilities()
+            capabilities = device._get_profile()
             validate_polling_plan(capabilities, configuration.polling_plan)
             device.start_polling(configuration.polling_plan)
             result = super().on_activate(state)
@@ -379,7 +397,7 @@ class LinkerbotHandNode(LifecycleNode):
                 and prepared.configuration is not None
             ):
                 validate_polling_plan(
-                    self._device.get_capabilities(), prepared.configuration.polling_plan
+                    self._device._get_profile(), prepared.configuration.polling_plan
                 )
         except Exception as error:
             return SetParametersResult(successful=False, reason=self._error_text(error))
@@ -688,6 +706,7 @@ class LinkerbotHandNode(LifecycleNode):
                 )
             self._device = None
             self._configuration = None
+            self._collection_clock.close()
             super().destroy_node()
             self._driver_destroyed = True
         finally:

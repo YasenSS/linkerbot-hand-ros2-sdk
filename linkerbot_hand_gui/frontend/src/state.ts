@@ -14,7 +14,8 @@ export function mergeState(previous: Device[], incoming: StateDevice[]): Device[
       ? delta : delta.length ? [...(before?.history || []), ...delta] : before?.history || [];
     const merged = {
       ...update,
-      capabilities: update.capabilities === undefined ? before?.capabilities ?? null : update.capabilities,
+      description: update.description === undefined ? before?.description ?? null : update.description,
+      device_info: update.device_info === undefined ? before?.device_info ?? null : update.device_info,
       connection: update.connection ?? before?.connection ?? {},
       model: update.model ?? before?.model ?? { available: false },
       history: history.length > 240 ? history.slice(-240) : history,

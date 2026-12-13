@@ -59,7 +59,6 @@ ros2 topic echo --once /diagnostics
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once /linkerbot_hand/capabilities
 ros2 param get /linkerbot_hand angles_hz
 ros2 param get /linkerbot_hand angle_feedback
 ros2 param get /linkerbot_hand force_hz
@@ -67,20 +66,18 @@ ros2 param get /linkerbot_hand publish_rate_hz
 ```
 
 使用与驱动兼容的 best-effort 状态订阅。除角度外，多数通道默认不轮询；但写命令回包也能更新缓存，
-因此 polling=0 不等于绝无状态。`publish_rate_hz=0` 暂停状态发布；正值控制空闲时的有效性复查，
-新缓存立即唤醒发布。相同 sequence 的有效性变化不是新设备样本。
+因此 polling=0 不等于绝无状态。`publish_rate_hz=0` 暂停状态发布；正值控制空闲缓存检查，
+新缓存立即唤醒发布。每个新采样序号只发布一次，过期状态由消费者与诊断判断。
 
 看 diagnostics 的 requested/achieved Hz、completed reads、feedback samples、timeouts、age、
 route miss 和 bus error，区分总线、设备与 ROS 接收问题。频率评估见[测试工具](frequency_benchmark.md)。
 
 ## 个别查询、服务或角度表示不可用
 
-以最新 capability 为准，检查 `firmware_unsupported_telemetry`；可选查询连续失败可能被 SDK
-停用，而连接继续工作。恢复连接后重新探测。全部请求无响应时先查总线和供电。
+以最新 capability 为准，检查 `firmware_unsupported_telemetry`；连续失败只暂停对应自动轮询，不修改设备能力；主动读取或重新应用频率可重试。全部请求无响应时先查总线和供电。
 服务不存在时先确认型号能力；配置回读服务成功后仍需检查来源、有效性和采样时间。
 
-`percent_valid=false` 或 `physical_rad_valid=false` 表示该表示没有可信映射，
-占位 0 不能当作实测角度。原始回复保留在 raw 中。
+没有可信映射时，显式请求 percent/rad 会报不支持。默认 raw 不受影响；映射支持由驱动内部描述统一说明。
 
 ## 命令被拒绝、被覆盖或未运动
 

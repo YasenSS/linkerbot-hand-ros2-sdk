@@ -145,12 +145,10 @@ In another terminal, load the same environment and read:
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-Expect `active`, `identity.verified=true` and angle `meta.valid=true`, `stale=false`.
-`joint_names` defines vector order; raw, percent and physical radians have separate validity masks.
+Expect `active`, `verified device identity` and a nonzero angle meta.sequence. Check acquisition freshness and generation. Array order comes from client.joint_names; see [message migration](messages.md).
 
 ## 6. Finish or continue
 

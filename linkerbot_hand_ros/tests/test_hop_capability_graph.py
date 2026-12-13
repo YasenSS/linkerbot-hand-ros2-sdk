@@ -6,9 +6,10 @@ from dataclasses import replace
 import pytest
 import rclpy
 from fakes_v1 import RuntimeFactory
-from linkerbot_hand import HandDevice, get_declared_capabilities
+from linkerbot_hand import HandDevice
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand_ros.client import HandCommandClient
-from linkerbot_hand_ros.conversion import capabilities_to_message
+from linkerbot_hand_ros.conversion import device_description_to_message
 from linkerbot_hand_ros.node import LinkerbotHandNode
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.lifecycle import TransitionCallbackReturn
@@ -125,23 +126,37 @@ def test_hop_driver_and_default_client_expose_only_supported_objects(model):
                 assert not driver.set_parameters_atomically(
                     [Parameter(name, value=1.0)]
                 ).successful
+            from linkerbot_hand.api._readings import _RawVectorSample
+            from sample_data import native_meta
+
+            factory.runtime.snapshot = replace(
+                factory.runtime.snapshot,
+                snapshot_sequence=factory.runtime.snapshot.snapshot_sequence + 1,
+                stall_detection_times=_RawVectorSample(
+                    (1,) * 20, native_meta(2), "StallDetectionTimeSample"
+                ),
+                stall_hold_currents=_RawVectorSample(
+                    (1,) * 20, native_meta(), "StallHoldCurrentSample"
+                ),
+            )
             response = driver._interfaces.management._get_stall_protection(
                 GetStallProtection.Request(timeout_s=0.5),
                 GetStallProtection.Response(),
             )
             assert response.success, response.message
-            assert list(response.state.thresholds.raw) == []
-            assert not response.state.thresholds.meta.valid
-            assert len(response.state.detection_times.raw) == 20
-            assert len(response.state.hold_currents.raw) == 20
+            assert list(response.thresholds) == []
+            assert (response.header.stamp.sec, response.header.stamp.nanosec) == (
+                1,
+                123,
+            )
+            assert len(response.detection_times) == 20
+            assert len(response.hold_currents) == 20
             assert factory.runtime.read_count == 2
         else:
-            assert commands.issuperset(unsupported_commands)
-            assert subscriptions.issuperset(
-                {f"{root}/command/{name}" for name in unsupported_commands}
-            )
+            assert "torques_limits" in commands
+            assert f"{root}/command/torques_limits" in subscriptions
             assert states.issuperset(
-                {f"{root}/state/{name}" for name in unsupported_states}
+                {f"{root}/state/{name}" for name in ("voltages", "torques")}
             )
             assert services.issuperset(
                 {f"{root}/{name}" for name in unsupported_getters}
@@ -161,13 +176,13 @@ def test_client_rolls_back_publishers_when_capability_update_fails(monkeypatch):
 
     def verified(model):
         profile = get_declared_capabilities(model, side="right", protocol="hop")
-        return capabilities_to_message(
+        return device_description_to_message(
             replace(profile, identity=replace(profile.identity, verified=True))
         )
 
     try:
         o30 = verified("O30")
-        client._update_capabilities(o30)
+        client._update_description(o30)
         publishers = dict(client._raw_publishers)
         names = node.get_publisher_names_and_types_by_node(
             node.get_name(), node.get_namespace()
@@ -175,14 +190,14 @@ def test_client_rolls_back_publishers_when_capability_update_fails(monkeypatch):
         create_publisher = node.create_publisher
 
         def fail_after_partial_creation(kind, topic, *args, **kwargs):
-            if topic.endswith("/motion_times"):
+            if topic.endswith("/torques"):
                 raise RuntimeError("publisher construction failed")
             return create_publisher(kind, topic, *args, **kwargs)
 
         monkeypatch.setattr(node, "create_publisher", fail_after_partial_creation)
         with pytest.raises(RuntimeError, match="publisher construction failed"):
-            client._update_capabilities(verified("L6"))
-        assert client._capabilities is o30
+            client._update_description(verified("L6"))
+        assert client._description is o30
         assert client._raw_publishers == publishers
         assert (
             node.get_publisher_names_and_types_by_node(
@@ -191,8 +206,8 @@ def test_client_rolls_back_publishers_when_capability_update_fails(monkeypatch):
             == names
         )
         monkeypatch.setattr(node, "create_publisher", create_publisher)
-        client._update_capabilities(verified("L6"))
-        assert "motion_times" in client._raw_publishers
+        client._update_description(verified("L6"))
+        assert "torques" in client._raw_publishers
     finally:
         client.destroy()
         node.destroy_node()
@@ -205,8 +220,8 @@ def test_client_creates_only_requested_supported_publishers():
     client = HandCommandClient(node, command_semantics=("speeds",))
     try:
         profile = get_declared_capabilities("L6", side="right", protocol="hop")
-        client._update_capabilities(
-            capabilities_to_message(
+        client._update_description(
+            device_description_to_message(
                 replace(profile, identity=replace(profile.identity, verified=True))
             )
         )
@@ -232,8 +247,8 @@ def test_client_removes_obsolete_publishers_after_capability_changes():
         l6 = get_declared_capabilities("L6", side="right", protocol="hop")
         o30 = get_declared_capabilities("O30", side="right")
         for profile in (l6, o30, l6):
-            client._update_capabilities(
-                capabilities_to_message(
+            client._update_description(
+                device_description_to_message(
                     replace(profile, identity=replace(profile.identity, verified=True))
                 )
             )
@@ -245,10 +260,10 @@ def test_client_removes_obsolete_publishers_after_capability_changes():
             }
             topic = "/linkerbot_hand/command/torques_limits"
             assert (topic in names) == (profile is l6)
-        client._update_capabilities(capabilities_to_message(l6))
+        client._update_description(device_description_to_message(l6))
         assert not client._raw_publishers
         client.destroy()
-        client._update_capabilities(capabilities_to_message(l6))
+        client._update_description(device_description_to_message(l6))
         assert not client._raw_publishers
     finally:
         client.destroy()

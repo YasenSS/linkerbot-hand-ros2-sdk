@@ -1,18 +1,22 @@
 """HOP profiles must survive manual and discovered ROS construction without I/O."""
 
 from dataclasses import replace
+from unittest.mock import Mock
 
 import pytest
 import rclpy
 from linkerbot_hand import (
+    CommandStage,
     HandSide,
     ProtocolKind,
     TelemetrySemantic,
     TransportKind,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.api.can_configuration import CANConfiguration
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.discovery import DiscoveryAddress, DiscoveryConfig
+from linkerbot_hand_ros.can_settings import configure_can
 from linkerbot_hand_ros.discovery_deployment import (
     deployment_from_selection,
     load_deployment,
@@ -25,6 +29,7 @@ from linkerbot_hand_ros.driver_config import (
 )
 from linkerbot_hand_ros.node import LinkerbotHandNode
 from linkerbot_hand_ros.parameter_updates import PARAMETER_DEFAULTS
+from linkerbot_hand_ros.transport_config import VendorCANFDConfiguration
 from linkerbot_hand_ros.transport_factory import TransportFactories, create_hand_device
 from rclpy.lifecycle import TransitionCallbackReturn
 from rclpy.parameter import Parameter
@@ -32,12 +37,14 @@ from test_discovery_launch import _hand_launch
 from test_discovery_startup import _candidate, _report
 from test_transport_factory import ConstructorSpy, NoIOTransport
 
+from linkerbot_hand_msgs.srv import ConfigureCAN
+
 
 def parameters(**updates):
     return {**PARAMETER_DEFAULTS, **updates}
 
 
-@pytest.mark.parametrize("model", ["O6", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
 @pytest.mark.parametrize("side", ["left", "right"])
 @pytest.mark.parametrize("wire", ["can", "can_fd"])
 def test_manual_hop_profile_reaches_real_sdk_and_transport_without_io(
@@ -59,7 +66,7 @@ def test_manual_hop_profile_reaches_real_sdk_and_transport_without_io(
         config, transport_factories=TransportFactories(classic, fd, ConstructorSpy())
     )
     try:
-        caps = device.get_capabilities()
+        caps = device._get_profile()
         assert caps.protocol is ProtocolKind.HOP
         assert caps.transport.kind is TransportKind(wire)
         assert config.device_config.hop_request_id == 0x123
@@ -74,6 +81,7 @@ def test_manual_hop_profile_reaches_real_sdk_and_transport_without_io(
 @pytest.mark.parametrize(
     "model,protocol,wire",
     [
+        ("L6", ProtocolKind.LEGACY, TransportKind.CAN),
         ("O6", ProtocolKind.LEGACY, TransportKind.CAN),
         ("O30", ProtocolKind.HOP, TransportKind.CAN_FD),
     ],
@@ -97,7 +105,7 @@ def test_default_protocol_and_transport_remain_compatible(model, protocol, wire)
         {"hop_request_id": 0x3FF},
         {"hop_brs": 1},
         {"hop_transport": "can", "hop_brs": True},
-        {"model": "L6", "hop_transport": "can"},
+        {"model": "L6", "protocol": "legacy", "hop_transport": "can"},
         {"protocol": "legacy", "hop_request_id": 1},
     ],
 )
@@ -122,7 +130,6 @@ def hop_candidate(model, wire, brs=False):
     )
     return replace(
         base,
-        capabilities=caps,
         channel=channel,
         wire_protocol=wire,
         hop_brs=brs,
@@ -131,7 +138,7 @@ def hop_candidate(model, wire, brs=False):
     )
 
 
-@pytest.mark.parametrize("model", ["O6", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
 @pytest.mark.parametrize(
     "wire,brs",
     [
@@ -149,12 +156,13 @@ def test_discovered_node_uses_full_sdk_recipe_and_locks_static_parameters(
     try:
         assert node.trigger_configure() == TransitionCallbackReturn.SUCCESS
         config = node._configuration
-        assert config.declared_capabilities is candidate.capabilities
+        assert config.declared_capabilities.protocol.value == "hop"
+        assert not hasattr(candidate, "capabilities")
         assert config.device_config.hop_request_id == 0x123
         assert config.device_config.hop_transport is wire
         assert config.device_config.hop_brs is brs
-        assert node._device.get_capabilities().protocol is ProtocolKind.HOP
-        assert node._device.get_capabilities().transport.kind is wire
+        assert node._device._get_profile().protocol is ProtocolKind.HOP
+        assert node._device._get_profile().transport.kind is wire
         assert not node._device.get_health().connected
         result = node.set_parameters_atomically([Parameter("hop_request_id", value=1)])
         assert not result.successful and "cleanup" in result.reason
@@ -163,7 +171,7 @@ def test_discovered_node_uses_full_sdk_recipe_and_locks_static_parameters(
         rclpy.try_shutdown()
 
 
-@pytest.mark.parametrize("model", ["O6", "O30"])
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
 def test_discovery_selection_and_persisted_binding_validate_hop_tactile(
     model, tmp_path
 ):
@@ -196,3 +204,81 @@ def test_discovery_selection_and_persisted_binding_validate_hop_tactile(
 def test_discovery_launch_rejects_manual_hop_overrides(name, value):
     with pytest.raises(ValueError, match="explicit manual parameters"):
         _hand_launch({"discover": "true", name: value})
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
+def test_vendor_adapter_constructs_classic_hop_without_io(model):
+    config = read_driver_configuration(
+        parameters(
+            model=model,
+            protocol="hop",
+            hop_transport="can",
+            transport_json='{"backend":"vendor_canfd"}',
+        ).__getitem__
+    )
+    transport = NoIOTransport()
+    vendor = ConstructorSpy(result=transport)
+    device = create_hand_device(
+        config,
+        transport_factories=TransportFactories(
+            ConstructorSpy(), ConstructorSpy(), vendor
+        ),
+    )
+    try:
+        assert device._get_profile().transport.kind is TransportKind.CAN
+        assert len(vendor.calls) == 1
+        assert transport.io_calls == 0
+    finally:
+        device.close()
+
+
+@pytest.mark.parametrize("model", ["L6", "O6", "O30"])
+@pytest.mark.parametrize("source,target", [("can_fd", "can"), ("can", "can_fd")])
+@pytest.mark.parametrize("vendor", [False, True])
+def test_mode_service_reconnects_verifies_and_saves(
+    model, source, target, vendor, monkeypatch
+):
+    config = read_driver_configuration(
+        parameters(model=model, protocol="hop", hop_transport=source).__getitem__
+    )
+    if vendor:
+        config = replace(config, transport=VendorCANFDConfiguration())
+    caps = config.declared_capabilities
+    caps = replace(
+        caps,
+        identity=replace(caps.identity, verified=True, serial_number="actual-device"),
+    )
+    before = CANConfiguration(
+        1, 2 if source == "can_fd" else 1, False, 1_000_000, 5_000_000
+    )
+    expected = replace(before, interface_type=2 if target == "can_fd" else 1)
+    device, alternate = Mock(), Mock()
+    device._get_profile.return_value = alternate._get_profile.return_value = caps
+    device.get_can_configuration.return_value = before
+    alternate.get_can_configuration.return_value = expected
+    alternate.save_parameters.return_value.wait.return_value = CommandStage.ACKNOWLEDGED
+    factory = Mock(return_value=alternate)
+    monkeypatch.setattr("linkerbot_hand_ros.can_settings.create_hand_device", factory)
+    adopt = Mock()
+    response = ConfigureCAN.Response()
+    configure_can(
+        device,
+        config,
+        None,
+        ConfigureCAN.Request(
+            action="mode", mode=target, save=True, serial_number="actual-device"
+        ),
+        response,
+        adopt,
+    )
+    device.stop_polling.assert_called_once()
+    device.set_can_mode.assert_called_once_with(target)
+    alternate.open.assert_called_once()
+    alternate.get_can_configuration.assert_called_once()
+    alternate.save_parameters.assert_called_once()
+    adopt.assert_called_once()
+    result_config = factory.call_args.args[0]
+    assert result_config.declared_capabilities.model == model
+    assert result_config.device_config.hop_transport is TransportKind(target)
+    assert response.can_switch_mode and response.saved
+    assert response.mode == response.active_mode == target

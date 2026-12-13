@@ -20,36 +20,31 @@ class Client:
         return SimpleNamespace(client_id=self.client_id, user_sequence=len(self.calls))
 
 
-def capabilities():
+def description():
     names = ["thumb_flex", "thumb_abd", "index", "middle", "ring", "pinky"]
     raw_range = {"minimum": 0, "maximum": 255, "integer_only": True}
     return {
-        "revision": "test",
-        "identity": {"model": "L6", "side": "left", "verified": True},
+        "model": "L6",
+        "side": "left",
+        "verified": True,
+        "connection_generation": "1",
+        "protocol": "legacy",
+        "transport": "can",
+        "actions": [],
+        "sensors": [],
+        "angle_command_feedback": True,
         "joints": [{"name": name, "raw_angle_range": raw_range} for name in names],
-        "commands": [
-            {
-                "semantic": "angles",
-                "channel_names": names,
-                "raw_ranges": [raw_range] * 6,
-            }
-        ],
-        "telemetry": [{"semantic": "angles", "stale_after_s": 0.5}],
+        "streams": [{"semantic": "angles", "stale_after_s": 0.5}],
     }
 
 
 def angles(sequence=1, generation=1, origin=1):
     return {
-        "joint_names": [joint["name"] for joint in capabilities()["joints"]],
         "raw": [10.0, 20.0, 30.0, 40.0, 50.0, 60.0],
         "meta": {
             "sequence": str(sequence),
+            "collected_at": {"sec": 100, "nanosec": sequence},
             "connection_generation": str(generation),
-            "valid": True,
-            "stale": False,
-            "age_s": 0.0,
-            "origin": origin,
-            "within_declared_range": True,
         },
     }
 
@@ -60,7 +55,7 @@ def rig():
     store = StateStore(clock=lambda: now[0])
     client = Client()
     device = store.add("/left/hand", client)
-    store.capabilities(device.name, capabilities())
+    store.description(device.name, description())
     store.update(device.name, "angles", angles())
     session = store.open_session()
     return store, device, client, session, now
@@ -154,10 +149,10 @@ def test_two_browser_sessions_cannot_interleave_targets(rig):
     assert client.calls[-1] == [10, 102, 30, 40, 50, 60]
 
 
-@pytest.mark.parametrize("origin", [0, 5])
-def test_command_cache_is_not_current_feedback(rig, origin):
+def test_missing_sample_is_not_current_feedback(rig):
     store, device, client, session, _ = rig
-    store.update(device.name, "angles", angles(2, origin=origin))
+    device.samples.clear()
+    store.update(device.name, "angles", angles(0))
     assert not store.snapshot(session)[0]["ready"]
     with pytest.raises(RequestError):
         store.operate(session, request(device))
@@ -182,7 +177,6 @@ def test_republished_sample_age_is_not_counted_twice(rig):
     store, device, _client, session, now = rig
     now[0] += 0.2
     cached = angles()
-    cached["meta"]["age_s"] = 0.2
     store.update(device.name, "angles", cached)
     now[0] += 0.1
     snapshot = store.snapshot(session)[0]
@@ -198,14 +192,17 @@ def test_republished_sample_age_is_not_counted_twice(rig):
 def test_reconnect_and_identity_changes_reject_old_commands(rig):
     store, device, client, session, _ = rig
     old = request(device)
+    changed = description()
+    changed["connection_generation"] = "2"
+    store.description(device.name, changed)
     store.update(device.name, "angles", angles(1, generation=2))
     with pytest.raises(RequestError, match="连接已变化"):
         store.operate(session, old)
     store.update(device.name, "angles", angles(100, generation=1))
     assert device.generation == "2"
-    different = deepcopy(capabilities())
-    different["identity"]["side"] = "right"
-    store.capabilities(device.name, different)
+    different = deepcopy(description())
+    different["side"] = "right"
+    store.description(device.name, different)
     assert not device.samples
     assert not client.calls
 
@@ -224,7 +221,7 @@ def test_client_failure_releases_target_and_propagates_reason(rig):
 
 def test_ambiguous_order_never_publishes(rig):
     store, device, _client, session, _ = rig
-    device.samples["angles"].payload["joint_names"].reverse()
+    device.description["joints"] = device.description["joints"][:-1]
     assert not store.snapshot(session)[0]["ready"]
     with pytest.raises(RequestError):
         store.operate(session, request(device))
@@ -304,9 +301,9 @@ def test_transfer_delay_counts_toward_sample_age_and_rejects_edit(rig):
     store, device, client, session, now = rig
     observed = now[0]
     now[0] += 0.2
-    caps = capabilities()
-    caps["telemetry"][0]["stale_after_s"] = 0.033
-    store.capabilities(device.name, caps)
+    caps = description()
+    caps["streams"][0]["stale_after_s"] = 0.033
+    store.description(device.name, caps)
     store._update_owned(device.name, "angles", angles(2), observed_at=observed)
     view = store.snapshot(session)[0]
     assert view["streams"]["angles"]["age_s"] == pytest.approx(0.2)
@@ -346,7 +343,7 @@ def test_slow_send_does_not_hold_registry_or_restore_invalid_lease(rig, change):
     client.set_angles = slow
     other = Client()
     second = store.add("second", other)
-    store.capabilities(second.name, capabilities())
+    store.description(second.name, description())
     store.update(second.name, "angles", angles())
     with ThreadPoolExecutor(max_workers=1) as pool:
         future = pool.submit(store.operate, session, request(device))
@@ -608,7 +605,7 @@ def test_enable_disable_are_capability_gated_and_clear_old_targets(rig):
     with pytest.raises(RequestError, match="不支持"):
         store.operate(session, request(device, action="enable"))
     assert not calls
-    device.capabilities["operations"] = {"enable": True, "disable": True}
+    device.description["actions"] = ["enable", "disable"]
     device.samples.clear()  # Power operations do not require angle polling.
     device.target = [50] * 6
     device.owner = session
@@ -626,7 +623,7 @@ def test_enable_disable_are_capability_gated_and_clear_old_targets(rig):
 
 def test_failed_disable_keeps_web_motion_paused(rig):
     store, device, client, session, _ = rig
-    device.capabilities["operations"] = {"disable": True}
+    device.description["actions"] = ["disable"]
 
     def fail(_):
         raise RuntimeError("device rejected operation")
@@ -679,3 +676,62 @@ def test_echo_test_is_explicit_exclusive_and_does_not_submit_browser_angles(rig)
     )
     assert calls == [True, False]
     assert not client.calls
+
+
+def test_layout_change_preserves_only_identity_for_the_matching_generation(rig):
+    store, device, _client, _session, _ = rig
+    info = {"serial_number": "actual-device", "meta": angles()["meta"]}
+    store.update(device.name, "device_info", info)
+    changed = description()
+    changed["sensors"] = [{"sensor_name": "thumb", "fields": []}]
+    store.description(device.name, changed)
+    assert device.samples["device_info"].payload == info
+    assert "angles" not in device.samples
+    changed["connection_generation"] = "2"
+    store.description(device.name, changed)
+    assert "device_info" not in device.samples
+
+
+def test_identity_arriving_before_new_description_is_not_lost(rig):
+    store, device, _client, session, _ = rig
+    info = {"serial_number": "new-device", "meta": angles(generation=2)["meta"]}
+    store.update(device.name, "device_info", info)
+    assert not store.snapshot(session)[0]["ready"]
+    assert store.snapshot(session)[0]["device_info"] is None
+    changed = description()
+    changed["connection_generation"] = "2"
+    store.description(device.name, changed)
+    assert device.samples["device_info"].payload == info
+    assert device.generation is None
+    store.update(device.name, "angles", angles(generation=2))
+    assert store.snapshot(session)[0]["ready"]
+
+
+def test_clock_rollback_preserves_identity_but_invalidates_old_edits(rig):
+    store, device, _client, session, _ = rig
+    info = {"serial_number": "actual-device", "meta": angles()["meta"]}
+    store.update(device.name, "device_info", info)
+    buffered = request(device)
+    sample = angles(sequence=2)
+    sample["meta"]["collected_at"]["sec"] = 10
+    store.update(device.name, "angles", sample)
+    view = store.snapshot(session)[0]
+    assert view["ready"]
+    assert view["device_info"] == info
+    assert len(view["history"]) == 1
+    with pytest.raises(RequestError, match="连接已变化"):
+        store.operate(session, buffered)
+    store.update(device.name, "angles", angles(sequence=3))
+    assert store.snapshot(session)[0]["device_info"] == info
+
+
+def test_new_connection_sample_clears_previous_identity(rig):
+    store, device, _client, session, _ = rig
+    info = {"serial_number": "old-device", "meta": angles()["meta"]}
+    store.update(device.name, "device_info", info)
+    # A newly verified connection must not inherit the prior device's identity.
+    changed = description()
+    changed["connection_generation"] = "2"
+    store.description(device.name, changed)
+    store.update(device.name, "angles", angles(generation=2))
+    assert store.snapshot(session)[0]["device_info"] is None

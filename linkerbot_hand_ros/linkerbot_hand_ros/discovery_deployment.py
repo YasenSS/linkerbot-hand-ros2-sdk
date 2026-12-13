@@ -10,13 +10,9 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import yaml
-from linkerbot_hand import (
-    DeviceCapabilities,
-    HandSide,
-    TransportKind,
-    ValidationError,
-    get_declared_capabilities,
-)
+from linkerbot_hand import HandSide, TransportKind, ValidationError
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from linkerbot_hand.discovery import (
     DiscoveryAddress,
     DiscoveryCandidate,
@@ -417,7 +413,7 @@ def select_hands(
                         candidate.model,
                         candidate.side.value,
                         parameters or {},
-                        capabilities=candidate.capabilities,
+                        capabilities=_candidate_profile(candidate),
                     ),
                 ),
                 candidate,
@@ -462,7 +458,7 @@ def select_hands(
                         candidate.model,
                         candidate.side.value,
                         parameters or {},
-                        capabilities=candidate.capabilities,
+                        capabilities=_candidate_profile(candidate),
                     ),
                 ),
                 candidate,
@@ -510,3 +506,14 @@ def deployment_from_selection(
         backends=tuple(sorted({h.candidate.channel.provider for h in selected})),
     )
     return Deployment(narrowed, tuple(h.binding for h in selected), autostart)
+
+
+def _candidate_profile(candidate):
+    return get_declared_capabilities(
+        candidate.model,
+        side=None if candidate.side.value == "not_applicable" else candidate.side,
+        protocol="hop"
+        if candidate.address.scheme in {"hop_endpoint", "o30_hop_endpoint"}
+        else "legacy",
+        transport_kind=candidate.wire_protocol,
+    )

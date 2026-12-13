@@ -4,7 +4,7 @@ import { DirectionTrend } from './ForceDirection';
 import { YuanChuPoints } from './YuanChuPoints';
 import { createRoot } from 'react-dom/client';
 const ModelView = lazy(() => import('./ModelView'));
-import { ageText, color, connection, defaultTactileField, displayDevice, finite, format, jointLabel, protocol, regionKey, regionPeak, sensorModel, tactileRegions, title } from './data';
+import { ageText, color, connection, defaultTactileField, displayDevice, finite, format, jointLabel, protocol, regionKey, regionPeak, regionCells, deviceInfo, sensorModel, tactileRegions, title } from './data';
 import type { ReactNode } from 'react';
 import type { Device, Joint, Region, Runtime } from './types';
 import './style.css';
@@ -177,22 +177,22 @@ function Controls({ device, connected, send, notify, finger, percent, setFinger,
   };
   const queryDisabled = !connected || !device.connection.polling_configurable || pausing || device.busy;
   return <section className="surface controls">
-    <div className="surface-header"><h2>关节控制</h2><span className="muted">{device.capabilities?.joints.length || 0} 通道 · 滑动实时发送</span></div>
-    <div className="joint-options"><div className="segmented" role="group" aria-label="手指筛选">{[['thumb','拇指'],['index','食指'],['middle','中指'],['ring','无名指'],['pinky','小指'],['all','全部']].map(([key,label])=><button type="button" key={key} aria-pressed={finger===key} onClick={()=>setFinger(key)}>{label}</button>)}</div><div className="segmented units" role="group" aria-label="角度显示单位"><button type="button" aria-pressed={percent} disabled={!device.capabilities?.joints.every(j=>j.percent_mapping.supported)} onClick={()=>setPercent(true)}>Percent %</button><button type="button" aria-pressed={!percent} onClick={()=>setPercent(false)}>{device.capabilities?.joints.every(j=>j.raw_angle_range.minimum===0&&j.raw_angle_range.maximum===255)?'Raw 0–255':'Raw 原始值'}</button></div></div>
+    <div className="surface-header"><h2>关节控制</h2><span className="muted">{device.description?.joints.length || 0} 通道 · 滑动实时发送</span></div>
+    <div className="joint-options"><div className="segmented" role="group" aria-label="手指筛选">{[['thumb','拇指'],['index','食指'],['middle','中指'],['ring','无名指'],['pinky','小指'],['all','全部']].map(([key,label])=><button type="button" key={key} aria-pressed={finger===key} onClick={()=>setFinger(key)}>{label}</button>)}</div><div className="segmented units" role="group" aria-label="角度显示单位"><button type="button" aria-pressed={percent} disabled={!device.description?.joints.every(j=>j.percent_mapping.supported)} onClick={()=>setPercent(true)}>Percent %</button><button type="button" aria-pressed={!percent} onClick={()=>setPercent(false)}>{device.description?.joints.every(j=>j.raw_angle_range.minimum===0&&j.raw_angle_range.maximum===255)?'Raw 0–255':'Raw 原始值'}</button></div></div>
     <div className="query-controls" aria-label="设备查询开关">
       <label><input type="checkbox" aria-label="角度查询" checked={anglesEnabled} disabled={queryDisabled || Number(device.connection.angles_resume_hz) === 0} onChange={e => void changePolling(e.target.checked, forceEnabled)} />角度查询</label>
       <label><input type="checkbox" aria-label="触觉查询" checked={forceEnabled} disabled={queryDisabled || Number(device.connection.force_resume_hz) === 0} onChange={e => void changePolling(anglesEnabled, e.target.checked)} />触觉查询</label>
       <span>{pausing ? '正在应用…' : !device.connection.polling_configurable ? '等待查询设置' : device.connection.polling_uncertain ? '查询设置未确认，请核对或重新设置' : !anglesEnabled ? '角度查询已关闭，控制禁用' : '关闭后停止设备周期查询'}</span>
     </div>
-    {(device.capabilities?.operations?.enable || device.capabilities?.operations?.disable) && <div className="device-operations" role="group" aria-label="设备使能控制">
-      {device.capabilities.operations.enable && <button className="button" disabled={!connected || device.detail === false || pausing || device.busy} onClick={() => void deviceOperation('enable')}>使能</button>}
-      {device.capabilities.operations.disable && <button className="button danger" disabled={!connected || device.detail === false || pausing || device.busy} onClick={() => void deviceOperation('disable')}>失能</button>}
+    {(device.description?.actions.includes("enable") || device.description?.actions.includes("disable")) && <div className="device-operations" role="group" aria-label="设备使能控制">
+      {device.description.actions.includes("enable") && <button className="button" disabled={!connected || device.detail === false || pausing || device.busy} onClick={() => void deviceOperation('enable')}>使能</button>}
+      {device.description.actions.includes("disable") && <button className="button danger" disabled={!connected || device.detail === false || pausing || device.busy} onClick={() => void deviceOperation('disable')}>失能</button>}
       <span className="muted">手动操作 · 结果见命令状态；失能后恢复控制需重新使能并恢复发送</span>
     </div>}
     <div className="joint-head"><span>控制通道</span><span>滑动调节</span><span>目标</span><span>反馈</span></div>
     <div className="joint-list">
-      {(device.capabilities?.joints || []).map((joint, index) => (finger === "all" || joint.name.split("_")[0] === finger) && <JointRow percent={percent} key={`${joint.name}:${disabled}:${percent}`} joint={joint} actual={device.streams.angles?.data.raw[index] ?? null} target={device.target?.[index] ?? null} disabled={disabled || (percent && !joint.percent_mapping.supported)} send={value => edit(index, value)} cancel={() => queue.current?.clear()} />)}
-      {!device.capabilities && <p className="empty-inline">等待设备能力信息</p>}
+      {(device.description?.joints || []).map((joint, index) => (finger === "all" || joint.name.split("_")[0] === finger) && <JointRow percent={percent} key={`${joint.name}:${disabled}:${percent}`} joint={joint} actual={device.streams.angles?.data.raw[index] ?? null} target={device.target?.[index] ?? null} disabled={disabled || (percent && !joint.percent_mapping.supported)} send={value => edit(index, value)} cancel={() => queue.current?.clear()} />)}
+      {!device.description && <p className="empty-inline">等待设备信息</p>}
     </div>
     <div className="controls-footer"><span>{!connected ? '连接已断开' : device.connection.angles_hz === 0 ? '角度查询已关闭，控制禁用' : device.paused ? '发送已暂停' : device.busy ? '另一浏览器正在控制' : !device.ready ? '等待有效设备反馈与就绪状态' : '滑动实时发送 · 仅发送最新目标 / 数值回车发送'}</span>
       <button className={`button ${device.paused ? '' : 'danger'}`} onClick={() => void pause()} disabled={!connected || pausing || Boolean(device.connection.angle_echo_test)}>{device.paused ? '恢复发送' : '暂停发送'}</button></div>
@@ -200,14 +200,14 @@ function Controls({ device, connected, send, notify, finger, percent, setFinger,
 }
 
 function RegionCard({ region, summary, history, minimum, maximum }: { history: Device['tactile_history']; region: Region; summary: Region[]; minimum: number; maximum: number }) {
-  const peak = regionPeak(region), shaped = region.rows > 0 && region.columns > 0 && region.rows * region.columns === region.values.length;
+  const peak = regionPeak(region), cells = regionCells(region), shaped = !!cells;
   const status = !region.valid ? '无可用数据' : region.stale ? '数据已过期' : '有效样本';
   const direction = [region, ...summary].find(s => s.field.toLowerCase() === 'fds' && s.values.length === 1);
   return <article className="surface sensor-card">
     <div className="sensor-heading"><strong>{region.label} · {region.field}</strong><span className={`badge ${region.valid && !region.stale ? 'good' : 'warm'}`}>{status}</span></div>
     {region.yuanChuPoints ? <YuanChuPoints region={region} /> : region.values.length === 1 ? <div className="scalar" style={{ borderColor: color(peak, minimum, maximum) }}>{format(region.values[0])}<small>{region.unit}</small></div>
       : shaped && region.values.length <= 4096 ? <div className="taxels" style={{ gridTemplateColumns: `repeat(${region.columns}, minmax(0, 1fr))` }} role="img" aria-label={`${region.label} ${region.rows} 行 ${region.columns} 列点阵`}>
-        {region.values.map((value, index) => <span key={index} style={{ background: color(region.valid && !region.stale ? value : null, minimum, maximum) }} title={`[${Math.floor(index / region.columns)}, ${index % region.columns}] ${format(value)} ${region.unit}${finite(value) && (value > maximum || value < minimum) ? ' · 超出色阶' : ''}`} />)}</div>
+        {cells!.map((value, index) => <span key={index} style={{ visibility: region.layout?.[index] === 0 ? 'hidden' : undefined, background: color(region.valid && !region.stale ? value : null, minimum, maximum) }} title={`[${Math.floor(index / region.columns)}, ${index % region.columns}] ${format(value)} ${region.unit}${finite(value) && (value > maximum || value < minimum) ? ' · 超出色阶' : ''}`} />)}</div>
       : <div className="vector">{region.values.length ? region.values.map(format).join(', ') : '—'}</div>}
     {direction && <DirectionTrend region={direction} history={history} />}
     {summary.length > 0 && <dl className="finger-summary">{summary.map(s => <div key={s.field}><dt>{s.field}</dt><dd>{s.valid && !s.stale ? format(s.values[0]) : '—'} {s.unit}</dd></div>)}</dl>}
@@ -229,7 +229,7 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
   const [tab, setTab] = useState('control'), [field, setField] = useState(''), [heat, setHeat] = useState(true);
   const [finger,setFinger]=useState('all'),[percent,setPercent]=useState(false);
   const [minimum, setMinimum] = useState(0), [maximum, setMaximum] = useState(255);
-  const preference = `hand-web:model:${device.capabilities?.identity.model || 'unknown'}`;
+  const preference = `hand-web:model:${device.description?.model || 'unknown'}`;
   const [showModel, setShowModel] = useState(() => { try { return localStorage.getItem(preference) !== 'hidden'; } catch { return true; } });
   const [modelHelp, setModelHelp] = useState(false), [refreshing, setRefreshing] = useState(false);
   const modelVisible = showModel && device.model.available;
@@ -271,19 +271,19 @@ function DeviceWorkspace({ device, connected, send, notify }: { device: Device; 
       <div className={`overview-grid ${modelVisible ? '' : 'without-model with-angle-chart'}`}>{modelVisible && <ModelBoundary key={device.model.urdf_url + ':' + device.model.revision}><Suspense fallback={<section className="surface">加载三维组件…</section>}><ModelView device={device} regions={picked} heat={heat && heatAllowed} minimum={minimum} maximum={maximum} /></Suspense></ModelBoundary>}<Controls finger={finger} percent={percent} setFinger={setFinger} setPercent={setPercent} key={`${device.id}:${device.epoch}:${connected}:${device.ready}`} device={device} connected={connected} send={send} notify={notify} />{!modelVisible && <AngleChart device={device} percent={percent} finger={finger} />}</div>
       <div className="lower-grid">{modelVisible && <AngleChart device={device} percent={percent} finger={finger} />}<StatusPanel device={device} /></div>
     </div>}
-    {tab === 'tactile' && <div id="panel-tactile" role="tabpanel" aria-labelledby="tab-tactile"><TactileChart device={device} selected={selected} finger={finger} /><div className="sensor-grid">{picked.map((r, i) => <RegionCard history={device.tactile_history} key={`${r.finger}:${r.field}:${i}`} region={r} summary={regions.filter(s => s.source === 'tactile_sensors' && s.finger === r.finger && s.values.length === 1 && (
+    {tab === 'tactile' && <div id="panel-tactile" role="tabpanel" aria-labelledby="tab-tactile"><TactileChart device={device} selected={selected} finger={finger} /><div className="sensor-grid">{picked.map((r, i) => <RegionCard history={device.tactile_history} key={`${r.finger}:${r.field}:${i}`} region={r} summary={regions.filter(s => s.finger === r.finger && s.values.length === 1 && (
         (r.yuanChuPoints && ['xs','ys','zs','t'].includes(s.field.toLowerCase())) ||
-        (r.source === 'tactile_sensors' && r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请查看驱动的触觉能力与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按消息中的实际行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
+        (r.field.toLowerCase() === 'fn' && ['HUAWEIKE','TSSP_HWK'].includes(r.sensorType || '') && ['fns','fts','fds'].includes(s.field.toLowerCase()))))} minimum={minimum} maximum={maximum} />)}</div>{!regions.length && <section className="surface empty-state"><h2>尚未收到触觉样本</h2><p>请检查传感器连接与查询频率；没有数值本身不代表设备错误。</p></section>}<p className="footnote">点阵按实际布局的行列绘制。每指标量只显示单值，不还原压力分布。灰色表示数据缺失或过期，零值保持有效。</p></div>}
     {tab === 'diagnostics' && <Diagnostics device={device} />}
-    {tab === 'info' && device.capabilities?.identity.protocol_name.toLowerCase().includes('hop') && <CANSettings key={`${device.id}:${device.epoch}:${device.generation}`} device={device} connected={connected} send={send} />}
+    {tab === 'info' && device.description?.protocol.toLowerCase().includes('hop') && <CANSettings key={`${device.id}:${device.epoch}:${device.generation}`} device={device} connected={connected} send={send} />}
     {<div hidden={tab !== 'info'} id="panel-info" role="tabpanel" aria-labelledby="tab-info"><FrequencySettings key={device.epoch} device={device} connected={connected} send={send} notify={notify} /><section className="surface info-panel device-details"><h2>驱动与设备信息</h2><dl className="device-info-grid">
       {[
         ['设备端点', device.id], ['当前协议', protocol(device)],
-        ['设备序列号', device.capabilities?.identity.serial_number || '未提供'], ['传感器型号', sensorModel(device)],
-        ['APP 程序版本', device.capabilities?.identity.firmware || '未提供'], ['机械结构版本', device.capabilities?.identity.mechanical_revision || '未提供'],
+        ['设备序列号', deviceInfo(device)?.serial_number || '未提供'], ['传感器型号', sensorModel(device)],
+        ['APP 程序版本', deviceInfo(device)?.firmware_version?.text || '未提供'], ['机械结构版本', deviceInfo(device)?.mechanical_version?.text || '未提供'],
         ['连接代次', device.generation ?? '尚无有效样本'], ['模型来源', device.model.revision || '该型号暂缺官方模型'],
       ].map(([label, value]) => <div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}
-      </dl><details><summary>查看驱动配置与完整能力</summary><pre>{JSON.stringify({ connection: device.connection, capabilities: device.capabilities }, null, 2)}</pre></details><p className="footnote">轮询频率可在本页查询配置中修改；刷新状态只更新当前设备视图，SDK 模式重新扫描需重启服务。暂停发送仅阻止本控制台的新目标，无法撤回已发送指令。</p></section></div>}
+      </dl><p className="footnote">轮询频率可在本页查询配置中修改；刷新状态只更新当前设备视图，SDK 模式重新扫描需重启服务。暂停发送仅阻止本控制台的新目标，无法撤回已发送指令。</p></section></div>}
   </>;
 }
 
@@ -301,11 +301,11 @@ function App() {
     <a className="skip" href="#workspace">跳到设备控制区</a>
     <header className="topbar"><button className="icon-button" aria-label={collapsed ? '展开设备工作区' : '收起设备工作区'} aria-expanded={!collapsed} aria-controls="device-sidebar" onClick={() => setCollapsed(!collapsed)}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v14H4zM9 5v14M13 9h4M13 13h4" /></svg></button><div className="brand"><img src={logoUrl} alt="LinkerBot" /><span>灵巧手控制台</span></div><span className={`connection-state ${gateway.connected ? 'online' : ''}`} role="status">{gateway.connected ? `${gateway.runtime.backend === 'ros2' ? 'ROS 2' : '控制台'} 已连接` : gateway.connectionError}</span></header>
     <div className={`layout ${collapsed ? 'collapsed' : ''}`}>
-      {!collapsed && <aside className="sidebar" id="device-sidebar"><div className="sidebar-title"><h2>设备工作区</h2><span className="count">{gateway.devices.length}</span></div><input className="search" aria-label="搜索设备" placeholder="搜索型号、通道或节点" value={search} onChange={e => setSearch(e.target.value)} /><nav aria-label="已发现的手"><div className="device-list">{matches.map(item => <button className={`device-item ${device?.id === item.id ? 'active' : ''}`} key={item.id} onClick={() => choose(item)} aria-pressed={device?.id === item.id}><span className="device-mark">{item.capabilities?.identity.model || '?'}</span><span><strong>{title(item)}</strong><small>{connection(item)}</small><small className="mono">{item.id}</small></span><span className={`dot ${item.ready && gateway.connected ? 'online' : ''}`} /></button>)}</div></nav>{!matches.length && <p className="empty-inline">{gateway.devices.length ? '没有匹配设备' : '等待已验证的设备信息'}</p>}<p className="sidebar-note">在同一 ROS 域内自动列出驱动，以完整节点路径区分。</p></aside>}
+      {!collapsed && <aside className="sidebar" id="device-sidebar"><div className="sidebar-title"><h2>设备工作区</h2><span className="count">{gateway.devices.length}</span></div><input className="search" aria-label="搜索设备" placeholder="搜索型号、通道或节点" value={search} onChange={e => setSearch(e.target.value)} /><nav aria-label="已发现的手"><div className="device-list">{matches.map(item => <button className={`device-item ${device?.id === item.id ? 'active' : ''}`} key={item.id} onClick={() => choose(item)} aria-pressed={device?.id === item.id}><span className="device-mark">{item.description?.model || '?'}</span><span><strong>{title(item)}</strong><small>{connection(item)}</small><small className="mono">{item.id}</small></span><span className={`dot ${item.ready && gateway.connected ? 'online' : ''}`} /></button>)}</div></nav>{!matches.length && <p className="empty-inline">{gateway.devices.length ? '没有匹配设备' : '等待已验证的设备信息'}</p>}<p className="sidebar-note">在同一 ROS 域内自动列出驱动，以完整节点路径区分。</p></aside>}
       <main id="workspace" className="main">
         <div className="breadcrumb">工作空间 / 灵巧手 / {device ? title(device) : '等待设备'}</div>
         <div className="page-heading"><div className="heading-title"><h1>{device ? title(device) : '连接你的灵巧手'}</h1><p className="mono">{device?.id || '设备连接后，会出现在左侧工作区'}</p></div>
-          {device && <div className="heading-metadata"><div><label>连接接口</label><strong>{connection(device)}</strong></div><div><label>实际协议</label><strong>{protocol(device)}</strong></div><div><label>控制通道</label><strong>{device.capabilities?.joints.length ?? '—'} 个</strong></div><div><label>角度 / 触觉实际频率</label><strong title={measured?.note}>{gateway.connected ? measured?.angles : '—'} / {gateway.connected ? measured?.force : '—'} Hz</strong></div></div>}
+          {device && <div className="heading-metadata"><div><label>连接接口</label><strong>{connection(device)}</strong></div><div><label>实际协议</label><strong>{protocol(device)}</strong></div><div><label>控制通道</label><strong>{device.description?.joints.length ?? '—'} 个</strong></div><div><label>角度 / 触觉实际频率</label><strong title={measured?.note}>{gateway.connected ? measured?.angles : '—'} / {gateway.connected ? measured?.force : '—'} Hz</strong></div></div>}
           <button className="button refresh" onClick={gateway.refresh}>刷新状态</button></div>
         {gateway.runtime.error && <p className="notice" role="alert">{gateway.runtime.error}</p>}
         {!!gateway.runtime.diagnostics.length && <details className="footnote"><summary>连接诊断（{gateway.runtime.diagnostics.length}）</summary>{gateway.runtime.diagnostics.map((text, i) => <p key={i}>{text}</p>)}</details>}

@@ -14,8 +14,8 @@
 
 ## 能力与单位
 
-- `capabilities.joints` 给出关节顺序、raw 范围与 percent 端点。
-- `capabilities.commands`、`telemetry`、`operations` 决定命令、状态与管理服务。
+- `HandCommandClient.joint_names` 给出关节顺序、raw 范围与 percent 端点。
+- 驱动校验、`telemetry`、`operations` 决定命令、状态与管理服务。
 - `firmware_unsupported_telemetry` 表示当前连接的固件拒绝了某些查询。
 - raw 保留协议值；是否有物理单位由 `raw_unit`、`raw_scale_note` 和 `unit_confidence` 说明。
 
@@ -29,7 +29,7 @@
 | `command_response` | 最近一次有效的设备写回复 | L6 配置速度、O6 电流上限、L20Lite 配置 |
 | `command_cache` | 本地成功下发的命令缓存 | L30 配置速度和电流上限 |
 
-缓存读取保留原采集时间与序号，`success=true` 仍可能 `stale=true`。恢复会使旧代次的缓存失效；没有数据时不会为了制造回读而自动发送写命令。
+缓存读取保留原采集时间与序号，`success=true` 仍可能返回旧数据；请按采集时间和能力的过期阈值判断。恢复会使旧代次的缓存失效；没有数据时不会为了制造回读而自动发送写命令。
 
 ## L6
 

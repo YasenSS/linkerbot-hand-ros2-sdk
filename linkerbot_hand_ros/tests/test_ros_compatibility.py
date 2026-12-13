@@ -240,10 +240,10 @@ def test_package_declares_direct_runtime_dependencies() -> None:
         "rclpy",
     ):
         assert f"<exec_depend>{dependency}</exec_depend>" in package_source
-    assert "<exec_depend>std_msgs</exec_depend>" not in package_source
+    assert "<exec_depend>std_msgs</exec_depend>" in package_source
     assert "<exec_depend>std_srvs</exec_depend>" not in package_source
     assert (
-        '<exec_depend version_gte="2.0.0" version_lt="3.0.0">'
+        '<exec_depend version_gte="3.0.0" version_lt="4.0.0">'
         "linkerbot_hand_msgs</exec_depend>"
     ) in package_source
 
