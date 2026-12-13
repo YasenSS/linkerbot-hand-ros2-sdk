@@ -6,7 +6,7 @@ import pytest
 from linkerbot_hand_gui.assets import ModelCatalog, package_share
 from linkerbot_hand_gui.publication import Publication, Viewer
 from linkerbot_hand_gui.store import HISTORY_SIZE, StateStore
-from test_store import Client, angles, capabilities, request
+from test_store import Client, angles, description, request
 
 
 @pytest.fixture
@@ -14,7 +14,7 @@ def rig():
     store = StateStore(clock=lambda: 0)
     for name in ("left", "right"):
         store.add(name, Client())
-        store.capabilities(name, capabilities())
+        store.description(name, description())
         store.update(name, "angles", angles())
     publication = Publication(store, ModelCatalog(package_share() / "models"), 20)
     owner, other = store.open_session(), store.open_session()
@@ -54,20 +54,20 @@ def test_metadata_changes_and_selected_details_are_independent_per_browser(rig):
     a, b = receive(publication, frame, owner), receive(publication, frame, other)
     assert a[0]["streams"] and not a[1]["streams"]
     assert b[1]["streams"] and not b[0]["streams"]
-    assert all("capabilities" in value for value in a + b)
+    assert all("description" in value for value in a + b)
     second = publication.capture()
     assert second.devices["left"].metadata is frame.devices["left"].metadata
     assert all(
-        "capabilities" not in value for value in receive(publication, second, owner)
+        "description" not in value for value in receive(publication, second, owner)
     )
     # Same revision string, new content must still reach all viewers.
-    changed = capabilities()
-    changed["identity"]["side"] = "right"
-    store.capabilities("left", changed)
+    changed = description()
+    changed["side"] = "right"
+    store.description("left", changed)
     third = publication.capture()
     for session in (owner, other):
         value = receive(publication, third, session)[0]
-        assert value["capabilities"]["identity"]["side"] == "right"
+        assert value["description"]["side"] == "right"
         assert value["epoch"] != a[0]["epoch"]
     store.devices["right"].connection["error"] = "offline"
     assert (
@@ -97,6 +97,9 @@ def test_history_delta_is_bounded_and_recovers_after_slow_consumer_and_switch(ri
     assert switched[0]["history"] == [] and switched[1]["history_reset"]
     publication.viewers[owner].selected = "left"
     assert receive(publication, publication.capture(), owner)[0]["history_reset"]
+    changed = description()
+    changed["connection_generation"] = "2"
+    store.description("left", changed)
     store.update("left", "angles", angles(1, generation=2))
     reconnected = receive(publication, publication.capture(), owner)[0]
     assert reconnected["history_reset"] and len(reconnected["history"]) == 1
@@ -104,9 +107,9 @@ def test_history_delta_is_bounded_and_recovers_after_slow_consumer_and_switch(ri
 
 def test_detached_captures_survive_updates_and_inputs_are_owned(rig):
     store, publication, owner, _other = rig
-    value = capabilities()
-    store.capabilities("left", value)
-    value["identity"]["side"] = "unexpected"
+    value = description()
+    store.description("left", value)
+    value["side"] = "unexpected"
     before = publication.capture()
     previous_message = before.message(owner, Viewer("left"))
     store.update("left", "angles", angles(2))
@@ -114,9 +117,9 @@ def test_detached_captures_survive_updates_and_inputs_are_owned(rig):
     store.devices["left"].connection["error"] = "later"
     assert before.message(owner, Viewer("left")) == previous_message
     detached = store.snapshot(owner)
-    detached[0]["capabilities"]["identity"]["model"] = "mutated"
+    detached[0]["description"]["model"] = "mutated"
     detached[0]["streams"]["angles"]["data"]["raw"][0] = -1
-    assert store.devices["left"].capabilities["identity"]["model"] == "L6"
+    assert store.devices["left"].description["model"] == "L6"
     assert store.devices["left"].samples["angles"].payload["raw"][0] == 10
 
 
@@ -128,15 +131,15 @@ def test_removal_readdition_and_new_viewers_get_complete_metadata(rig):
     assert [d["id"] for d in remaining] == ["right"]
     assert "left" not in publication.viewers[owner].metadata
     store.add("left", Client())
-    store.capabilities("left", capabilities())
+    store.description("left", description())
     store.update("left", "angles", angles())
     returned = receive(publication, publication.capture(), owner)[1]
-    assert returned["capabilities"] and returned["epoch"] != original["epoch"]
+    assert returned["description"] and returned["epoch"] != original["epoch"]
     assert returned["history_reset"]
     newcomer = store.open_session()
     publication.viewers[newcomer] = Viewer("right")
     new = receive(publication, publication.capture(), newcomer)
-    assert all("capabilities" in d for d in new)
+    assert all("description" in d for d in new)
     assert new[0]["history_reset"]
 
 
@@ -174,7 +177,7 @@ def test_cached_metadata_does_not_freeze_age_validity_or_lease(rig):
     assert initial["ready"] and initial["target"]
     store.clock = lambda: 0.6  # angles policy is 0.5 seconds
     later = receive(publication, publication.capture(), owner)[0]
-    assert "capabilities" not in later
+    assert "description" not in later
     assert later["streams"]["angles"]["stale"]
     assert later["streams"]["angles"]["age_s"] == pytest.approx(0.6)
     assert not later["ready"] and later["target"] is None
@@ -243,6 +246,9 @@ def test_readiness_observed_before_reconnect_cannot_mark_new_epoch_ready(rig):
     def reconnect():
         with store.lock:
             store.invalidate(store.devices["left"])
+            changed = description()
+            changed["connection_generation"] = "2"
+            store.description("left", changed)
             store.update("left", "angles", angles(1, generation=2))
         return True
 
@@ -302,3 +308,20 @@ async def test_slow_capture_keeps_loop_responsive_and_drains_before_exit(rig):
             await producer
     assert len(calls) == 1
     assert not any(t.name.startswith("hand-web-frames") for t in threading.enumerate())
+
+
+def test_device_identity_is_published_once_outside_layout_and_value_streams(rig):
+    store, publication, owner, _other = rig
+    info = {
+        "serial_number": "one-identity",
+        "reported_side": "left",
+        "meta": angles()["meta"],
+    }
+    store.update("left", "device_info", info)
+    value = receive(publication, publication.capture(), owner)[0]
+    assert value["device_info"] == info
+    assert "device_info" not in value["streams"]
+    assert "capabilities" not in value
+    assert "serial_number" not in value["description"]
+    second = receive(publication, publication.capture(), owner)[0]
+    assert "device_info" not in second

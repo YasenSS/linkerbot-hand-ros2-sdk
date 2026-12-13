@@ -10,17 +10,13 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any
 
 from builtin_interfaces.msg import Time
-from linkerbot_hand import (
-    CommandHandle,
-    CommandSemantic,
-    DeviceCapabilities,
-    HandDevice,
-    LifecycleError,
-)
+from linkerbot_hand import CommandHandle, CommandSemantic, HandDevice, LifecycleError
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from rclpy.lifecycle import LifecycleNode
 
 from linkerbot_hand_msgs.msg import (
@@ -45,15 +41,9 @@ from .qos import (
 
 _RAW_COMMANDS = (
     CommandSemantic.SPEEDS,
-    CommandSemantic.ACCELERATIONS,
     CommandSemantic.CURRENT_LIMITS,
     CommandSemantic.TORQUES_LIMITS,
     CommandSemantic.TORQUES,
-    CommandSemantic.MOTION_TIMES,
-    CommandSemantic.LIMIT_COMPENSATIONS,
-    CommandSemantic.POSITION_KP,
-    CommandSemantic.POSITION_KD,
-    CommandSemantic.TORQUE_KD,
 )
 _STATUS_BATCH_CAPACITY = 512
 
@@ -227,6 +217,9 @@ class CommandInterface:
         monotonic_now = time.monotonic()
         converted: list[tuple[int, _TrackedCommand, HandCommandStatus, int]] = []
         for command_id, tracked in changed:
+            # Observe progress independently of optional serialized history.
+            # A later transition during conversion is retried on the next tick.
+            transition_count = len(tracked.handle.history)
             try:
                 message = self._message(
                     tracked,
@@ -236,7 +229,7 @@ class CommandInterface:
             except Exception as error:
                 self._report_status_error(error)
                 continue
-            converted.append((command_id, tracked, message, len(message.transitions)))
+            converted.append((command_id, tracked, message, transition_count))
         if not converted:
             return 0
 
@@ -283,6 +276,11 @@ class CommandInterface:
         with self._lock:
             return len(self._tracked)
 
+    @property
+    def has_unfinished_commands(self) -> bool:
+        with self._lock:
+            return any(not tracked.handle.done for tracked in self._tracked.values())
+
     def _handle_angles(self, message: HandJointCommand) -> None:
         self._route(lambda: route_joint_command(self._device(), message))
 
@@ -294,6 +292,11 @@ class CommandInterface:
         self._route(lambda: route_raw_command(self._device(), semantic, message))
 
     def _route(self, submit: Callable[[], RoutedCommand]) -> None:
+        lock = getattr(self._node, "_parameter_lock", None)
+        with lock if lock is not None else nullcontext():
+            self._route_locked(submit)
+
+    def _route_locked(self, submit: Callable[[], RoutedCommand]) -> None:
         driver_received_at = time.monotonic()
         if not self._is_active():
             self._on_error(RuntimeError("lifecycle node is not active"))
@@ -320,6 +323,7 @@ class CommandInterface:
             driver_received_at=tracked.driver_received_at,
             monotonic_now=monotonic_now,
             ros_now_ns=ros_now_ns,
+            include_history=self._node.get_parameter("publish_command_history").value,
         )
 
     def _make_room(self) -> int | None:

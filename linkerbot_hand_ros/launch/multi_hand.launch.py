@@ -14,6 +14,9 @@ def generate_launch_description() -> LaunchDescription:
     return LaunchDescription(
         [
             DeclareLaunchArgument(
+                "log_level", default_value="info", description="ROS node log level"
+            ),
+            DeclareLaunchArgument(
                 "config",
                 default_value="",
                 description="ROS parameter YAML or generated discovery deployment; empty uses packaged multi_hand.yaml",

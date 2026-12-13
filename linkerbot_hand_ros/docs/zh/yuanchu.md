@@ -34,30 +34,28 @@ ros2 launch linkerbot_hand_gui hand_gui.launch.py
 
 ## 三种传感器的话题
 
-默认节点 `/linkerbot_hand` 下，共同的完整话题为 `/linkerbot_hand/state/tactile_sensors`，类型为 `linkerbot_hand_msgs/msg/HandTactileSensorState`。
+默认节点 `/linkerbot_hand` 下，各物理量使用 `state/force_<字段>`，消息类型按字段区分。传感器型号、静态触点布局和可读字段通过 `get_sensor_info` 服务获取。
 
 - TASHAN_GATHER：`state/force_fn`、`state/force_ft`、`state/force_fd`、`state/force_px`。每指每字段一个标量；方向、接近数据不推断为力单位。沿用 `force_fn_hz/force_ft_hz/force_fd_hz/force_px_hz`。
 - TSSP_JZG：`state/force_fn` 为法向点阵，`state/force_fns` 为设备报告的法向合力。阵列点数按设备描述，不固定为 70。沿用 `force_fn_hz/force_fns_hz`。
 - TSSP_YC：`state/force_xyz`、`state/force_xs`、`state/force_ys`、`state/force_zs`、`state/force_t`。分别对应三轴点阵、三轴整指合力和触觉温度；新增频率参数均默认 0。温度不是电机温度，`zs` 不替代 `fns`。
 
-字段话题类型为 `linkerbot_hand_msgs/msg/HandForceField`。仅实际收到的字段会有数据；发现阶段预建的话题不代表设备支持。话题前缀随节点名和命名空间变化。
+所有 `state/force_*` 使用 `HandForceField`：`header, rows, cols, layout, fields, sensors`。每指只有 `raw`；无效点为 `NaN`，空 `raw` 表示缺失，零值仍是有效读数。
 
 ## 消息结构与单位
 
-每个字段包含五指的 `sensors`，通过 `sensor_name` 区分手指。
+`xyz` 带 `header`、数值形状 `rows=3`、`cols=19`、35 项物理触点 `layout`、`fields=[x,y,z]` 和 `sensors`。传感器槽位按低频描述顺序排列。通过 `get_sensor_info` 的 sensor_name 确认槽位，不在每条触觉样本重复名称。
 
-- `element_count`：元素个数。单标量为 1，点阵为实际点数。
-- `component_count`：每元素分量数。元触 xyz 为 3，其他标量字段为 1。
-- `raw`：元触每指按 `[Fx1,Fy1,Fz1,...,Fx19,Fy19,Fz19]` 排列，共 57 个数值。
-- `valid_values`：每元素一个有效性标记。元触为 19 个标记，各自适用于该点的三个分量。
-- `present=false`、`element_count=0`、空数组表示缺失，不是测量值为零。
-- 原始数值不换算，`unit` 保留设备力单位。元触 `0.01N` 的原始值 100 对应 1 N；触觉温度字段单位 `degC`。未知单位不猜测。
+- `raw`：元触每指按 `[Fx1,...,Fx19,Fy1,...,Fy19,Fz1,...,Fz19]` 排列，共 57 个原始数值，不补矩阵空位。
+- 空 `raw` 表示该槽位缺少此字段，无效触点为 `NaN`，不把缺失或无效数据变成零。每个传感器槽位只包含 `raw`，不附带在线或有效布尔标志。
+- 布局的 1 表示物理触点存在，与是否受力无关；元触 `rows=3`、`cols=19` 表示三轴 × 触点；`layout` 是独立的 5×7 物理掩码，其中 19 个 1 依次对应每个轴段的 19 个值。
+- 原始数值不换算，单位和分量数由配套低频内部描述供 Web 使用。元触 `0.01N` 的原始值 100 对应 1 N；触觉温度字段单位 `degC`，未知单位不猜测。
 
-完整话题的字段中同样有 `element_count/component_count`；还保留协议语义、数据类型、字节偏移、原始字节和传感器元数据。
+不再重复发布完整 descriptor、原始字节、字节偏移或矩阵/合力兼容话题。详见[触觉与传感器信息](force.md)。
 
 ## 频率和时间
 
-同一触觉数据流按请求频率最大值共享读取。例如 xyz=10 Hz、t=1 Hz 时，温度随完整帧一起采集；这不构成独立的 1 Hz 温度发布限速。发布定时器扫描缓存，只在采样元数据变化时发布，各字段不会各自重复发送同一个物理读取请求。实际频率取决于总线和分片耗时。消息保留 SDK 样本时间、序号和连接代次；五指/分片顺序读取，不保证硬件同步。
+同一触觉数据流按请求频率最大值共享读取。例如 xyz=10 Hz、t=1 Hz 时，温度随完整帧一起采集；这不构成独立的 1 Hz 温度发布限速。发布定时器扫描缓存，只在采样元数据变化时发布，各字段不会各自重复发送同一个物理读取请求。实际频率取决于总线和分片耗时。新版消息的 `header.stamp` 保留 SDK 样本时间；五指/分片顺序读取，不保证硬件同步。
 
 ## 订阅
 
@@ -65,7 +63,7 @@ ros2 launch linkerbot_hand_gui hand_gui.launch.py
 
 ```bash
 ros2 topic echo /linkerbot_hand/state/force_xyz --qos-reliability best_effort
-ros2 topic echo /linkerbot_hand/state/tactile_sensors --qos-reliability best_effort
+ros2 topic echo /linkerbot_hand/state/force_xyz --qos-reliability best_effort
 ros2 topic hz /linkerbot_hand/state/force_xyz
 ```
 

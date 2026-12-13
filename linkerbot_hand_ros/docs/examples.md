@@ -2,15 +2,14 @@
 
 Activate the driver with [quick start](quick_start.md). For multiple hands, replace `/linkerbot_hand` with the actual path. Array order and ranges come from device capabilities.
 
-## Read capabilities and feedback
+## Inspect the actual field topics and feedback
 
 ```bash
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ros2 topic echo /linkerbot_hand/command/status
 ```
 
-Verify identity, angle `meta.valid=true`, `stale=false` and current generation. Check `percent_valid` per axis. L6 also requires the correct [position mode](l6.md#model-details-and-management).
+Verify identity, nonzero angle sequence, acquisition freshness and current generation. Use the model conversion mappings for derived formats. L6 also requires the correct [position mode](l6.md#model-details-and-management).
 
 ## Send one O6 angle target
 
@@ -20,7 +19,7 @@ These commands move a six-joint O6. Check clearance, current angles and directio
 ros2 run linkerbot_hand_ros angle_command --values 50 50 50 50 50 50
 ```
 
-Default percent uses 0..100: flexion axes use 0 for flexed and 100 for extended; other axes follow capability endpoint labels. Use `--raw --values ...` for exact protocol integers. The tool waits for readiness and checks protocol-terminal status, not mechanical arrival.
+Default percent uses 0..100: flexion axes use 0 for flexed and 100 for extended; other axes follow the model percent direction. Use `--raw --values ...` for exact protocol integers. The tool waits for readiness and checks protocol-terminal status, not mechanical arrival.
 
 For direct ROS publication, specify correlation IDs:
 
@@ -116,7 +115,7 @@ ros2 service call /linkerbot_hand/recover \
   linkerbot_hand_msgs/srv/Recover '{timeout_s: 1.0}'
 ```
 
-Configuration reads can query the device, read device-reply caches or read local command caches. Inspect `state.meta`, units and [read modes](models.md#three-configuration-read-modes). Services are exposed only when supported.
+Configuration reads can query the device, read device-reply caches or read local command caches. See the model units and [read modes](models.md#three-configuration-read-modes). Services are exposed only when supported.
 
 Stop target production before recovery. Wait for valid new-generation state and explicitly submit new targets instead of replaying old ones. Dispatch and ACK do not prove mechanical arrival; the [application](business_integration.md) decides tolerance and settle time.
 

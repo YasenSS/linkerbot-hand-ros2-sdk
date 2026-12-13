@@ -2,12 +2,43 @@
 
 First check platform scope: Linux uses SocketCAN (classic CAN/CAN FD) and MiniCANFD; Windows uses PCAN (classic CAN/CAN FD), MiniCANFD and SLCAN (CAN FD). `backends` does not enable sources from another platform. For `backend ... is unavailable on this platform`, use a supported template. A Linux adapter exposed as a SocketCAN network interface uses SocketCAN; serial SLCAN mode is outside this entry point.
 
-Keep the scan summary, failure lines and final lifecycle error from one attempt. Read `operation` (SDK operation), `backend`, `channel`/`native_channel`, `protocol`, role namespace and configuration path. `stage` names the container phase and `cause` retains the original exception. Missing SDK fields are not inferred; `backend=selection` denotes filtering, not an adapter. See [configuration examples](discovery_examples.md).
+Normal logs show scan scope, one line per hand with its model/side/interface/protocol,
+and short errors. `no usable CAN channels` means no channel was enumerated: check
+the adapter, driver/library and UP state. `no hand identified on can0` means that
+channel was enumerated but no hand identity was confirmed: check power, wiring,
+CAN/CAN FD mode and bitrates, and resolve preceding backend errors. Neither message
+proves that no device exists.
+For an existing interface without the administrative `UP` flag, `interface_down`
+names the interface and asks you to bring it UP first. That interface is not
+probed and gets no duplicate "not enumerated" message. If no other usable channel
+exists, the final startup error also names the DOWN interfaces. Single-hand mode
+keeps the `no_hand_found` error code; read the message for the specific cause.
+During automatic discovery, if a hand is identified on UP interface `can0` while
+`can1` is DOWN, normal logs still note `can1` and startup proceeds with the hand
+on `can0`. The DOWN notice alone does not fail startup.
+Long configuration paths are shortened in the middle to retain the actual error
+at the end. Wrapped exceptions include a short root-cause headline when needed,
+without the full chain. A deployment requiring MiniCANFD always keeps its library
+failure in normal logs.
+
+Append `log_level:=debug` to the original launch command for full diagnostics:
+
+```bash
+ros2 launch linkerbot_hand_ros hand.launch.py discover:=true log_level:=debug
+ros2 launch linkerbot_hand_ros multi_hand.launch.py discover:=true output:=./hands-debug.yaml log_level:=debug
+```
+
+For direct `ros2 run` commands, use `--ros-args --log-level debug` instead.
+
+DEBUG retains native-library search paths, `operation`, `backend`,
+`channel`/`native_channel`, protocol endpoints, container `stage` and the original
+`cause` chain. Missing SDK fields are not inferred; `backend=selection` denotes
+filtering, not an adapter. See [configuration examples](discovery_examples.md).
 
 Illustrative log format, not hardware observations:
 
 ```text
-discovery unavailable: requested discovery channel was not enumerated (operation=enumerate_selection_unavailable error_type=DiscoveryError backend=selection native_channel='can0')
+discovery unavailable: selection can0: requested discovery channel was not enumerated
 activate failed: [identity_mismatch] ... (node=/left_hand/linkerbot_hand backend=socketcan channel='can0' protocol=can scheme=classic_can_id request_id=0x28 response_id=0x28 extended_id=False)
 ```
 
@@ -67,7 +98,7 @@ Inspect earlier backend errors and the requested scope. Restrict known interface
 
 ## Probe close or runtime cleanup failures
 
-Diagnostics retain the original interface/protocol and each cleanup cause. Unreleased probe resources block saving/starting. After runtime close failure, confirm the connection state and release resources according to the SDK/adapter requirements. Process exit alone does not establish that a native resource was released.
+Normal logs give a short cleanup cause; DEBUG retains the original interface/protocol and complete cleanup errors. Unreleased probe resources block saving/starting. After runtime close failure, confirm the connection state and release resources according to the SDK/adapter requirements. Process exit alone does not establish that a native resource was released.
 
 ## `identity_mismatch` or a saved role that does not match
 

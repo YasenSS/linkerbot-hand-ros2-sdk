@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { deviceInfo } from './data';
 import type { Device } from './types';
 
 export interface CANState {
@@ -24,7 +25,7 @@ export function CANSettings({device, connected, send}: Props) {
     try {
       async function request(operation: string, fields: Record<string, unknown> = {}) {
         const result = await send(device, 'can_configuration', {operation, ...fields,
-          serial_number: device.capabilities?.identity.serial_number || ''});
+          serial_number: deviceInfo(device)?.serial_number || ''});
         if (!result.ok || !result.can) throw new Error(result.error || '设备未确认');
         return result.can;
       }
@@ -51,7 +52,7 @@ export function CANSettings({device, connected, send}: Props) {
   useEffect(() => { if (connected) void run('read'); else setState(undefined); }, [connected]);
   const selected = draft ?? state;
   const changed = selected && state && (selected.mode !== state.mode || selected.brs !== state.brs);
-  const disabled = busy || !connected || !state || !device.capabilities?.identity.serial_number;
+  const disabled = busy || !connected || !state || !deviceInfo(device)?.serial_number;
   const showBrsHint = !disabled && state?.can_switch_mode && selected?.mode === 'can_fd' && selected.brs;
   return <section className="surface info-panel"><h2>CAN 通信配置</h2>
     <p>设备配置模式　{state ? (state.mode === 'can_fd' ? 'CAN FD' : 'CAN') : '待读取'}　 ·　 BRS　{state ? (state.mode === 'can' ? '不适用' : state.brs ? '已开启' : '已关闭') : '待读取'}</p>

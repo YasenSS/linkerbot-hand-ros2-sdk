@@ -64,13 +64,14 @@ Changes after configure require deactivate/cleanup first.
 | `force_hz` | 0 | All supported descriptor-based tactile fields; legacy fn + fns |
 | `force_fn_hz`, `force_fns_hz`, `force_ft_hz`, `force_fts_hz`, `force_fd_hz`, `force_fds_hz`, `force_px_hz` | 0 | Named tactile field requests |
 | `temperature_hz`, `current_hz`, `faults_hz`, `voltage_hz` | 0 | Corresponding queried telemetry |
-| `torques_hz` | 0 | Capability-declared torque channel; L6 is output/mode, O30 measured torque |
-| `publish_rate_hz` | 100 | Idle cache age/stale checks; zero pauses state publication |
+| `torques_hz` | 0 | Capability-declared torque channel; L6 is output/mode |
+| `publish_rate_hz` | 100 | Idle cache checks; zero pauses state publication |
 | `diagnostic_rate_hz` | 1 | Diagnostics publication |
 
 Unsupported positive query rates fail validation. Zero stops that channel's query request,
 without erasing cache or preventing command feedback. SDK cache changes trigger immediate publication;
-sequence or validity changes produce state messages. Publication rate does not cap device polling.
+Idle cache checks are capped at 100 Hz; fresh samples still wake publication immediately,
+including when they arrive faster than 100 Hz. Only a new acquisition sequence produces state messages. Consumers derive staleness without replaying old data. Publication rate does not cap device polling.
 
 `angle_feedback` accepts `query_only` (only query responses publish as angle state),
 `command_feedback_only` (no supplementary queries; requires `returns_current_state=true`),
@@ -164,3 +165,17 @@ ros2 launch linkerbot_hand_ros multi_hand.launch.py config:=/absolute/path/hands
 [Discovery deployments](discovery.md) add scanning and identity constraints using a different YAML schema.
 
 [Back to overview](getting_started.md) · [简体中文](zh/configuration.md)
+
+## On-demand output
+
+`publish_joint_states` defaults to false; enable it at startup to publish raw `position` and the original acquisition timestamp, with empty name/velocity/effort. Its position unit is currently raw counts, not radians. publish_command_history defaults to false and can be enabled dynamically for diagnostic histories. Both are hand.launch.py arguments. See [messages](messages.md).
+
+## Concise diagnostics
+
+`diagnostics_verbose` defaults to false and can be changed at runtime. The default
+contains communication health, active/paused/error channel rates, timeouts and
+fault summaries with abnormal joints only. Set it to true for full frame/byte,
+command and sample-age counters. Current ROS operation failures affect status;
+historical totals do not keep a recovered device in warning. Unknown bus-error
+counts remain none. Web displays the supplied diagnostics; the benchmark explicitly
+enables full counters.

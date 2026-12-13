@@ -14,7 +14,7 @@ ros2 launch linkerbot_hand_ros hand.launch.py \
 
 ## Joint order
 
-Use the current `capabilities.joints` and state `joint_names` for array order. This table identifies the joints:
+Use the current low-rate `HandCommandClient.joint_names` for array order; state arrays do not repeat names. This table identifies the joints:
 
 | Position | `joint_names` | Joint |
 | ---: | --- | --- |
@@ -29,20 +29,19 @@ Use the current `capabilities.joints` and state `joint_names` for array order. T
 | 9 | `pinky_abd` | Little finger abduction |
 | 10 | `thumb_rotation` | Thumb rotation |
 
-## Identity and capabilities
+## Device identity
 
 ```bash
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 service call /linkerbot_hand/get_device_info \
   linkerbot_hand_msgs/srv/GetDeviceInfo '{timeout_s: 0.2}'
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-Check `identity.verified=true`, then inspect supported commands, ranges, tactile fields and configuration read modes.
+Check `verified device identity`, then inspect supported commands, ranges, tactile fields and configuration read modes.
 
 ## Angle control
 
-Angle state contains `raw`, `percent` and optional `physical_rad`. Check `meta.valid`, `meta.stale` and per-axis validity before use. Flexion percent uses 0 for flexed and 100 for extended; directional joints follow capability endpoint labels.
+Angle state contains `header`, `unit` and `raw`. Use `header.stamp` as the acquisition time; derive percent/rad explicitly from available mappings. Flexion percent uses 0 for flexed and 100 for extended; directional joints follow the model percent direction.
 
 ```bash
 ros2 run linkerbot_hand_ros angle_command --values 50 50 50 50 50 50 50 50 50 50
@@ -66,7 +65,7 @@ ros2 service call /linkerbot_hand/get_configured_speeds \
 
 ## Acceleration settings
 
-Use `HandCommandClient.set_accelerations(raw_values)` or `command/accelerations`. Read raw ranges from `capabilities.commands`.
+Use the `set_accelerations` service (`SetRawValues`) with the complete raw array; observe `command/status` using the returned `command_id`. Read raw ranges from driver validation.
 
 ## State and tactile reads
 
@@ -80,7 +79,7 @@ Enable other supported state channels through [parameters](configuration.md). Re
 
 ```bash
 ros2 param set /linkerbot_hand force_fn_hz 10.0
-ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/tactile
+ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/force_fn
 ```
 
 Matrix messages retain each finger layout; summing cells does not produce a device-reported force resultant. Fields, units and validity are described in [tactile data](force.md).

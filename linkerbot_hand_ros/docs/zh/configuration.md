@@ -63,13 +63,13 @@ configure 后不能修改以下参数，需先 deactivate/cleanup：
 | `force_hz` | 0 | 描述符触觉的全部支持字段；旧协议保留 fn + fns |
 | `force_fn_hz`, `force_fns_hz`, `force_ft_hz`, `force_fts_hz`, `force_fd_hz`, `force_fds_hz`, `force_px_hz` | 0 | 具名触觉字段请求 |
 | `temperature_hz`, `current_hz`, `faults_hz`, `voltage_hz` | 0 | 相应实时状态查询 |
-| `torques_hz` | 0 | capability 声明的转矩通道；L6 为输出/模式，O30 为实测转矩 |
-| `publish_rate_hz` | 100 | 空闲缓存有效性复查；0 暂停状态发布 |
+| `torques_hz` | 0 | 设备协议支持的转矩通道；L6 为输出/模式 |
+| `publish_rate_hz` | 100 | 空闲缓存检查；0 暂停状态发布 |
 | `diagnostic_rate_hz` | 1 | diagnostics 发布频率 |
 
 非零查询频率须有对应 capability。0 停止该通道的主动查询，不清除缓存，也不阻止命令回显。
 `publish_rate_hz=0` 仅停止 ROS 状态发布；SDK 查询仍按 polling plan 运行。
-SDK 新缓存会立即唤醒发布，空闲时才按发布频率检查 age/stale；sequence 或有效性变化才发布。
+SDK 新缓存会立即唤醒发布，空闲时按发布频率检查缓存（最多 100 Hz，避免重复扫描）；仅新采样序号产生状态消息。消费者自行判断过期，不重复发布旧样本。
 
 `angle_feedback`：
 
@@ -163,3 +163,17 @@ ros2 launch linkerbot_hand_ros multi_hand.launch.py config:=/absolute/path/hands
 需要扫描生成及身份约束时使用[发现部署](discovery.md)，其 YAML 与 ROS 参数文件结构不同。
 
 [返回总览](getting_started.md) · [English](../configuration.md)
+
+## 按需输出
+
+`publish_joint_states` 默认 false，可在启动时启用，发布 raw `position` 和原始采样时间戳，name/velocity/effort 为空，当前 position 单位不是弧度；publish_command_history 默认 false，可动态启用诊断阶段历史。两者均是 hand.launch.py 参数。详见[消息字段](messages.md)。
+
+## 精简诊断
+
+`diagnostics_verbose` 默认 false，可动态设置。默认只给通信健康、启用/暂停/出错的轮询通道频率及超时、设备故障摘要和异常关节；正常关节不逐项列出。完整帧/字节、命令历史计数、采样年龄等调试计数按需启用：
+
+```bash
+ros2 param set /linkerbot_hand diagnostics_verbose true
+```
+
+最近 ROS 发布/命令错误会影响当前状态；累计历史错误不会让恢复后的状态永久报警。设备故障样本仍保留采集时间和序号；未知总线错误计数保持 none，不填 0。Web 的诊断页面展示驱动当前提供的数据，测频工具主动启用详细计数。

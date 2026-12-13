@@ -17,7 +17,6 @@ from rclpy.parameter import Parameter
 
 @pytest.mark.parametrize("asynchronous", [True, False])
 def test_callback_can_wait_for_activation_and_new_terminal_status(asynchronous):
-    wait_timeout = 5.0
     rclpy.init()
     driver = LinkerbotHandNode(device_factory=DeviceBuilder())
     node = Node("waiting_controller")
@@ -27,6 +26,9 @@ def test_callback_can_wait_for_activation_and_new_terminal_status(asynchronous):
         else MultiThreadedExecutor(num_threads=2)
     )
     client = HandCommandClient(node)
+    # Activation creates DDS command endpoints and can exceed four seconds on
+    # busy runners. This check verifies executor progress, not startup latency.
+    readiness_timeout_s = 15.0
     result = []
     executor.add_node(driver)
     executor.add_node(node)
@@ -37,21 +39,17 @@ def test_callback_can_wait_for_activation_and_new_terminal_status(asynchronous):
 
     async def async_callback():
         caller.cancel()
-        assert await client.wait_until_ready_async(wait_timeout)
+        assert await client.wait_until_ready_async(readiness_timeout_s)
         publication = client.set_percent_angles([50.0] * 6)
         result.append(
-            await client.wait_for_terminal_status_async(
-                publication.user_sequence, wait_timeout
-            )
+            await client.wait_for_terminal_status_async(publication.user_sequence, 4.0)
         )
 
     def sync_callback():
         caller.cancel()
-        assert client.wait_until_ready(wait_timeout)
+        assert client.wait_until_ready(readiness_timeout_s)
         publication = client.set_percent_angles([50.0] * 6)
-        result.append(
-            client.wait_for_terminal_status(publication.user_sequence, wait_timeout)
-        )
+        result.append(client.wait_for_terminal_status(publication.user_sequence, 4.0))
 
     try:
         assert driver.trigger_configure() == TransitionCallbackReturn.SUCCESS
@@ -59,7 +57,7 @@ def test_callback_can_wait_for_activation_and_new_terminal_status(asynchronous):
         caller = node.create_timer(
             0.001, async_callback if asynchronous else sync_callback
         )
-        deadline = time.monotonic() + 2 * wait_timeout + 1.0
+        deadline = time.monotonic() + readiness_timeout_s + 5.0
         while not result and time.monotonic() < deadline:
             executor.spin_once(timeout_sec=0.05)
         assert len(result) == 1

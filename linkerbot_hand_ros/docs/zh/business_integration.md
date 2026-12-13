@@ -5,12 +5,12 @@
 
 ## 就绪与启动
 
-1. configure 驱动，读取 declared capability。
-2. activate，等待 `identity.verified=true`、设备信息及 operational diagnostics。
+1. configure 驱动，等待驱动配置完成。
+2. activate，等待 `设备身份已验证`、设备信息及 operational diagnostics。
 3. 等待当前 `connection_generation` 的有效角度 baseline，确认 fault 与业务安全条件。
 4. 启用命令产生逻辑。
 
-按 capability 获取关节名称/顺序、percent 端点、raw 范围、命令和 telemetry 支持性。
+通过 `client.joint_names` 获取关节顺序，客户端与驱动自动校验控制范围。
 客户端 `is_ready("angles")` 还核对指定驱动的 active 状态及命令订阅归属；
 它不能替代设备健康和机械安全检查。就绪有效期与 executor 约定见[客户端等待](client_waits.md)。
 
@@ -35,16 +35,16 @@ setpoint 全部下发。`SUPERSEDED` 表示目标在 transport claim 前确认�
 
 Topic 状态用 `(client_id, user_sequence)` 关联，服务写命令用返回的 `command_id`。
 直接订阅 `HandCommandStatusBatch` 时遍历 `statuses[]`；客户端已展开批消息并过滤自己的 `client_id`。
-状态 `transitions[]` 保存阶段历史，可结合 publisher/driver 时间戳分析延迟。
+transitions 默认空；显式开启 publish_command_history 后可结合 publisher/driver 时间戳分析延迟。
 
 ## 反馈与到位
 
 收到 `HandJointState` 后检查：
 
-- `meta.valid=true`、`meta.stale=false`，代次与当前连接一致。
-- `joint_names` 与 verified capability 完全一致。
-- 使用 percent/弧度的轴分别具有 `percent_valid`/`physical_rad_valid`。
-- 以 `meta.sequence` 判断新设备样本；仅有效性变化也可能发布相同 sequence。
+- meta.sequence > 0，采集时间未超过 业务设定的新鲜度阈值，代次与当前能力一致。
+- raw 数组长度和顺序对应 verified client.joint_names。
+- percent/rad 只按完整、可信映射显式转换；不要填入缺失映射的零值。
+- 每个新采样推进 sequence；缓存重复读取不算新采样。
 
 只对新鲜有效样本计算误差和稳定时间；丢样、过期、断连或换代次时重置到位窗口。
 raw、percent、物理弧度是独立表示，不能互相冒充；配置速度、限制值和实时测量的区别见[型号指南](models.md)。

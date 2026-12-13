@@ -76,6 +76,7 @@ def test_operational_health_maps_to_ok_without_other_sdk_state() -> None:
         model="L6",
         active=True,
         health=_operational_health(),
+        verbose=True,
     )
 
     assert status.level == DiagnosticStatus.OK
@@ -114,10 +115,11 @@ def test_repeated_sdk_errors_take_priority_over_stale_angles() -> None:
     )
 
     assert status.level == DiagnosticStatus.ERROR
-    assert status.message == "repeated SDK I/O errors"
+    assert status.message == "repeated SDK errors"
     values = {item.key: item.value for item in status.values}
     assert values["recent_error_code"] == "transport"
-    assert values["recent_error_type"] == "TransportError"
+    assert values["recent_error_code"] == "transport"
+    assert "recent_error_type" not in values
 
 
 def test_inactive_lifecycle_is_reported_without_requiring_a_connection() -> None:
@@ -130,3 +132,79 @@ def test_inactive_lifecycle_is_reported_without_requiring_a_connection() -> None
 
     assert status.level == DiagnosticStatus.WARN
     assert status.message == "lifecycle node is inactive"
+
+
+def test_paused_channel_remains_visible_after_other_channels_succeed():
+    health = _operational_health()
+    health = replace(health, channels=(replace(health.channels[0], paused=True),))
+    status = build_diagnostic_status(
+        node_name="/hand", model="L6", active=True, health=health
+    )
+    values = {item.key: item.value for item in status.values}
+    assert status.level == DiagnosticStatus.WARN
+    assert "paused" in status.message
+    assert values["channel_angles_paused"] == "True"
+    assert values["channel_angles_requested_hz"] == "100.0"
+    assert values["transport_bus_errors"] == "none"
+    health = replace(health, transport=replace(health.transport, bus_errors=19))
+    status = build_diagnostic_status(
+        node_name="/hand", model="L6", active=True, health=health
+    )
+    assert (
+        next(v.value for v in status.values if v.key == "transport_bus_errors") == "19"
+    )
+
+
+def test_default_diagnostics_omit_unused_channels_and_historical_detail():
+    health = _operational_health()
+    summary = build_diagnostic_status(
+        node_name="/hand", model="L6", active=True, health=health
+    )
+    detail = build_diagnostic_status(
+        node_name="/hand", model="L6", active=True, health=health, verbose=True
+    )
+    values = {item.key: item.value for item in summary.values}
+    assert summary.level == detail.level
+    assert len(summary.values) < len(detail.values)
+    assert "channel_angles_sequence" not in values
+    assert "channel_angles_achieved_hz" in values
+    assert "transport_bus_errors" in values
+    idle = replace(
+        health,
+        channels=tuple(
+            replace(c, requested_hz=0, timeouts=0, paused=False)
+            for c in health.channels
+        ),
+    )
+    status = build_diagnostic_status(
+        node_name="/hand", model="L6", active=True, health=idle
+    )
+    assert not any(item.key.startswith("channel_") for item in status.values)
+
+
+def test_ros_current_failures_affect_status_but_cumulative_errors_do_not():
+    from types import SimpleNamespace
+
+    metrics = SimpleNamespace(
+        latest_state_failed=True,
+        latest_command_failed=False,
+        latest_feedback_failed=False,
+        last_error="publish failed",
+    )
+    status = build_diagnostic_status(
+        node_name="/hand",
+        model="L6",
+        active=True,
+        health=_operational_health(),
+        driver_metrics=metrics,
+    )
+    assert status.level == DiagnosticStatus.WARN and "publish failed" in status.message
+    metrics.latest_state_failed = False
+    status = build_diagnostic_status(
+        node_name="/hand",
+        model="L6",
+        active=True,
+        health=_operational_health(),
+        driver_metrics=metrics,
+    )
+    assert status.level == DiagnosticStatus.OK

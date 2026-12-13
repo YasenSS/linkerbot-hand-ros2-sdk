@@ -8,11 +8,12 @@ from __future__ import annotations
 import math
 import time
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from linkerbot_hand import (
     CommandSemantic,
-    DeviceCapabilities,
+    DeviceNotReadyError,
     ErrorCode,
     HandDevice,
     HandError,
@@ -23,13 +24,15 @@ from linkerbot_hand import (
     UnsupportedOperationError,
     ValidationError,
 )
-from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from linkerbot_hand.capabilities.types import DeviceCapabilities
+from rclpy.callback_groups import CallbackGroup, MutuallyExclusiveCallbackGroup
 from rclpy.lifecycle import LifecycleNode
 
 from linkerbot_hand_msgs.msg import HandRawCommand
 from linkerbot_hand_msgs.srv import (
     GetDeviceInfo,
     GetRawValues,
+    GetSensorInfo,
     GetStallProtection,
     Recover,
     SetRawValues,
@@ -47,8 +50,9 @@ from .command_router import (
 from .conversion import (
     device_info_to_message,
     stall_protection_to_message,
-    telemetry_sample_to_message,
+    state_telemetry_to_message,
 )
+from .conversion.sensor_info import sensor_info_to_messages
 
 _STALL_SETTERS = {
     "stall_detection_times": CommandSemantic.STALL_DETECTION_TIMES,
@@ -56,6 +60,8 @@ _STALL_SETTERS = {
     "stall_hold_currents": CommandSemantic.STALL_HOLD_CURRENTS,
 }
 _CONFIG_SETTERS = {
+    "accelerations": CommandSemantic.ACCELERATIONS,
+    "motion_times": CommandSemantic.MOTION_TIMES,
     **_STALL_SETTERS,
     "limit_compensations": CommandSemantic.LIMIT_COMPENSATIONS,
     "position_kp": CommandSemantic.POSITION_KP,
@@ -101,6 +107,7 @@ class ManagementInterface:
         self._track = track
         self._shutdown_timeout_s = shutdown_timeout_s
         self._gate = gate
+        self._test_admission = CallbackGate(name=f"{node.get_name()}-management-test")
         self._worker = AdminWorker(
             capacity=worker_capacity,
             name=f"{node.get_name()}-admin",
@@ -147,6 +154,10 @@ class ManagementInterface:
                 "~/get_device_info",
                 self._get_device_info,
             )
+        if any(
+            field.query_channel is not None for field in self._capabilities.force_fields
+        ):
+            self._add_service(GetSensorInfo, "~/get_sensor_info", self._get_sensor_info)
         if operations.read_stall_protection:
             self._add_service(
                 GetStallProtection,
@@ -170,6 +181,7 @@ class ManagementInterface:
                         request,
                         response,
                     ),
+                    callback_group=self._node.default_callback_group,
                 )
         for name, semantic in _CONFIG_SETTERS.items():
             if name in _STALL_SETTERS or self._capabilities.command(semantic) is None:
@@ -180,6 +192,7 @@ class ManagementInterface:
                 lambda request, response, value=name: self._set_raw_values(
                     value, request, response
                 ),
+                callback_group=self._node.default_callback_group,
             )
         for semantic, getter in _RAW_GETTERS.items():
             if self._capabilities.telemetry_channel(semantic) is None:
@@ -202,16 +215,39 @@ class ManagementInterface:
                     request,
                     response,
                 ),
+                callback_group=self._node.default_callback_group,
             )
 
-    def _add_service(self, service_type: Any, name: str, callback: Any) -> None:
+    def _add_service(
+        self,
+        service_type: Any,
+        name: str,
+        callback: Any,
+        *,
+        callback_group: CallbackGroup | None = None,
+    ) -> None:
+        def guarded(request, response):
+            # The test switch refuses to start while a callback is admitted.
+            # Do not hold the parameter lock while a slow SDK read completes.
+            with self._test_admission.admit():
+                return callback(request, response)
+
+        # Command services only submit and track an SDK handle. Keep these short
+        # callbacks in the lifecycle/control group so deactivate cannot overtake
+        # submission; blocking reads and recovery retain their independent group.
         service = self._node.create_service(
             service_type,
             name,
-            callback,
-            callback_group=self._callback_group,
+            guarded,
+            callback_group=(
+                self._callback_group if callback_group is None else callback_group
+            ),
         )
         self._services.append(service)
+
+    @property
+    def busy(self) -> bool:
+        return self._test_admission.in_flight > 0
 
     def _get_device_info(
         self,
@@ -223,17 +259,37 @@ class ManagementInterface:
                 return response
             try:
                 timeout = self._request_timeout(request.timeout_s)
-                info = self._worker.call(
+                info, _ = self._worker.call(
                     "get_device_info",
-                    lambda: self._device().get_device_info(timeout),
+                    lambda: self._read_in_generation(
+                        lambda: self._device().get_device_info(timeout)
+                    ),
                     timeout_s=_worker_timeout(timeout),
                 )
                 response.success = True
-                response.info = device_info_to_message(
-                    info,
-                    ros_now_ns=self._node.get_clock().now().nanoseconds,
-                )
+                response.info = device_info_to_message(info)
                 response.message = "device information refreshed"
+            except Exception as error:
+                _set_failure(response, error)
+            return response
+
+    def _get_sensor_info(self, request, response):
+        with self._gate.admit() as admitted:
+            if not self._require_ready(admitted, response):
+                return response
+            try:
+                timeout = self._request_timeout(request.timeout_s)
+                info, generation = self._worker.call(
+                    "get_sensor_info",
+                    lambda: self._read_in_generation(
+                        lambda: self._device().get_sensor_info(timeout=timeout)
+                    ),
+                    timeout_s=_worker_timeout(timeout),
+                )
+                response.sensors = sensor_info_to_messages(info)
+                response.connection_generation = generation
+                response.success = True
+                response.message = "sensor information available"
             except Exception as error:
                 _set_failure(response, error)
             return response
@@ -248,24 +304,40 @@ class ManagementInterface:
                 return response
             try:
                 timeout = self._request_timeout(request.timeout_s)
-                snapshot = self._worker.call(
+                snapshot, generation = self._worker.call(
                     "get_stall_protection",
-                    lambda: self._read_stall_protection(timeout),
+                    lambda: self._read_in_generation(
+                        lambda: self._read_stall_protection(timeout)
+                    ),
                     timeout_s=_worker_timeout(timeout),
                 )
                 message = stall_protection_to_message(
                     snapshot,
-                    self._device().get_capabilities(),
-                    ros_now_ns=self._node.get_clock().now().nanoseconds,
+                    self._device()._get_profile(),
+                    connection_generation=generation,
                 )
                 if message is None:
                     raise RuntimeError("stall protection cache is unavailable")
+                response.detection_times = message.detection_times
+                response.detection_times_unit = message.detection_times_unit
+                response.thresholds = message.thresholds
+                response.thresholds_unit = message.thresholds_unit
+                response.hold_currents = message.hold_currents
+                response.hold_currents_unit = message.hold_currents_unit
+                response.header = message.header
                 response.success = True
-                response.state = message
                 response.message = "stall protection refreshed"
             except Exception as error:
                 _set_failure(response, error)
             return response
+
+    def _read_in_generation(self, read):
+        """Bind service metadata to its actual session, never publisher lag."""
+        generation = self._device().get_health().connection_generation
+        result = read()
+        if self._device().get_health().connection_generation != generation:
+            raise DeviceNotReadyError("connection changed during service read")
+        return result, generation
 
     def _get_raw_values(
         self,
@@ -279,23 +351,22 @@ class ManagementInterface:
             try:
                 timeout = self._request_timeout(request.timeout_s)
                 device = self._device()
-                capability = device.get_capabilities().telemetry_channel(semantic)
+                capability = device._get_profile().telemetry_channel(semantic)
                 if capability is None:
                     raise UnsupportedOperationError(f"{semantic.value} is unsupported")
                 getter_name = _RAW_GETTERS[semantic]
                 getter = getattr(device, getter_name)
                 # The SDK getter owns query/cache and firmware support semantics.
                 # Never emulate a query by writing a target or refreshing a stamp.
-                sample = self._worker.call(
+                sample, _generation = self._worker.call(
                     getter_name,
-                    lambda: getter(timeout),
+                    lambda: self._read_in_generation(lambda: getter(timeout)),
                     timeout_s=_worker_timeout(timeout),
                 )
-                response.state = telemetry_sample_to_message(
-                    sample,
-                    capability,
-                    ros_now_ns=self._node.get_clock().now().nanoseconds,
-                )
+                message = state_telemetry_to_message(sample, capability)
+                response.raw = message.raw
+                response.unit = message.unit
+                response.header = message.header
                 response.success = True
                 if capability.read_mode is ReadMode.COMMAND_CACHE:
                     response.message = "local command cache; no device query performed"
@@ -381,11 +452,13 @@ class ManagementInterface:
     def _read_stall_protection(self, timeout_s: float) -> HandSnapshot:
         deadline = time.monotonic() + timeout_s
         device = self._device()
-        for getter in (
-            device.get_stall_detection_times,
-            device.get_stall_thresholds,
-            device.get_stall_hold_currents,
+        for semantic, getter in (
+            (TelemetrySemantic.STALL_DETECTION_TIMES, device.get_stall_detection_times),
+            (TelemetrySemantic.STALL_THRESHOLDS, device.get_stall_thresholds),
+            (TelemetrySemantic.STALL_HOLD_CURRENTS, device.get_stall_hold_currents),
         ):
+            if self._capabilities.telemetry_channel(semantic) is None:
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError(
@@ -419,7 +492,10 @@ class ManagementInterface:
     ) -> bool:
         """Reject work the gate refused or the lifecycle no longer accepts."""
 
-        if admitted and self._is_active():
+        lock = getattr(self._node, "_parameter_lock", None)
+        with lock if lock is not None else nullcontext():
+            ready = admitted and self._is_active()
+        if ready:
             return True
         if accepted_field:
             response.accepted = False

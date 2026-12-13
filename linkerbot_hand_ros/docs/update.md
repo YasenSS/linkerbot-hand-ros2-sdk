@@ -29,7 +29,7 @@ git -C ~/linkerbot_deps/linkerbot-hand remote set-url origin \
 git -C ~/linkerbot_deps/linkerbot-hand switch main
 git -C ~/linkerbot_deps/linkerbot-hand pull --ff-only origin main
 git -C "$HOME/linkerbot_${ROS_DISTRO}_ws/src/linkerbot-hand-ros" remote set-url origin \
-  https://github.com/linker-bot/linkerbot-hand-ros-sdk.git
+  https://github.com/linker-bot/linkerbot-hand-ros2-sdk.git
 git -C "$HOME/linkerbot_${ROS_DISTRO}_ws/src/linkerbot-hand-ros" switch main
 git -C "$HOME/linkerbot_${ROS_DISTRO}_ws/src/linkerbot-hand-ros" pull --ff-only origin main
 python -m pip install -e "$HOME/linkerbot_deps/linkerbot-transport[all]" \

@@ -1,147 +1,124 @@
 import { describe, expect, it } from 'vitest';
-import { color, defaultTactileField, displayDevice, protocol, regionKey, regionPeak, sensorModel, tactileRegions } from './data';
-import type { Device, Meta } from './types';
-
-const meta: Meta = { sequence: '18446744073709551615', connection_generation: '4', age_s: 0, valid: true, stale: false, origin: 1, within_declared_range: true, collected_at: { sec: 1, nanosec: 0 } };
-function device(streams: Device['streams']): Device { return { streams } as Device; }
-describe('device identity', () => {
-  it.each([['legacy', 'can', 'CAN'], ['legacy', 'can_fd', 'CAN FD'], ['HOP', 'can', 'HOP CAN'], ['HOP', 'can_fd', 'HOP CAN FD']])('shows %s on %s', (name, kind, expected) => {
-    expect(protocol({ capabilities: { identity: { protocol_name: name }, transport: { kind } } } as Device)).toBe(expected);
+import { color, defaultTactileField, displayDevice, modelJointAngle, protocol, regionKey, regionPeak, sensorModel, tactileRegions } from './data';
+import type { AngleData, Device, Joint, Meta, Region } from './types';
+const meta: Meta = { sequence: '18446744073709551615', connection_generation: '4', collected_at: { sec: 0, nanosec: 0 } };
+function device(): Device {
+  return { generation: '4', description: { connection_generation: '4', model: 'O6',
+    sensors: [{ sensor_name: 'thumb', sensor_type: 'TSSP_HWK', data_unit: 'N', data_range: 255, fields: [{ semantic: 'fn', unit: 'N', encoding: 'U8', element_count: 40, component_count: 1, rows: 10, columns: 4 }] }],
+  }, streams: { force_fn: { age_s: 0, stale: false, data: { meta, sensors: [{ raw: Array(40).fill(0) }] } } } } as unknown as Device;
+}
+describe('model pose from raw feedback', () => {
+  const binding = { index: 0, joint: 'thumb_mcp', lower: 0.1, upper: 1.7, raw_minimum: 0, raw_maximum: 255 };
+  it.each([[0, 0.1], [255, 1.7], [127.5, 0.9], [-1, 0.1], [256, 1.7]])('maps O30 raw %s to %s', (raw, expected) => {
+    expect(modelJointAngle(binding, { raw: [raw], meta })).toBeCloseTo(expected);
   });
-  it('uses available sensor types from the current connection', () => {
-    const current = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: ['TSSP_YC', 'TSSP_YC', 'HUAWEIKE'].map(sensor_type => ({ sensor_type, available: true } as never)) } } });
-    current.generation = '4';
-    expect(sensorModel(current)).toBe('TSSP_YC、HUAWEIKE');
-    current.generation = '5';
-    expect(sensorModel(current)).toBe('未提供');
+  it.each([null, NaN, Infinity])('ignores invalid raw %s', raw => {
+    expect(modelJointAngle(binding, { raw: [raw], meta })).toBeUndefined();
+  });
+  it('derives percent only from the low-rate joint layout', () => {
+    const model = { index: 0, joint: 'lh_index', lower: 0, upper: 1.5 };
+    const joints = [{ percent_mapping: { supported: true, raw_at_zero: 255, raw_at_hundred: 0 } }] as Joint[];
+    expect(modelJointAngle(model, { raw: [255], meta }, joints)).toBe(1.5);
+    expect(modelJointAngle(model, { raw: [0], meta }, joints)).toBe(0);
+    joints[0].percent_mapping.supported = false;
+    expect(modelJointAngle(model, { raw: [0], meta }, joints)).toBeUndefined();
   });
 });
-describe('tactile projection', () => {
-  it('renders the full O6 HWK Fn pad even with rectangle fill disabled', () => {
-    const values = Array.from({ length: 40 }, (_, index) => index);
-    const sample = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: [{
-      finger_name: 'thumb', available: true, sensor_type: 'TSSP_HWK', rectangle_fill: false,
-      requested_rows: 10, maximum_rows: 10, requested_columns: 4, maximum_columns: 4,
-      fields: [{ semantic: 'Fn', values, element_count: 40, component_count: 1, data_type: 'U8' }],
-    } as never] } } });
-    sample.capabilities = { identity: { model: 'O6' } } as Device['capabilities'];
-    expect(tactileRegions(sample)[0]).toMatchObject({ rows: 10, columns: 4, values });
-    values.pop();
-    expect(tactileRegions(sample)[0]).toMatchObject({ rows: 0, columns: 0 });
+describe('identity and layout', () => {
+  it.each([['legacy', 'can', 'CAN'], ['legacy', 'can_fd', 'CAN FD'], ['HOP', 'can', 'HOP CAN'], ['HOP', 'can_fd', 'HOP CAN FD']])('shows %s on %s', (name, kind, expected) => {
+    expect(protocol({ description: { protocol: name, transport: kind } } as unknown as Device)).toBe(expected);
   });
-  it('keeps O30 Fn/Ft/Fd/Px as four scalar fields without making taxels', () => {
-    const d = device({ tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: [{ finger_name: 'index', available: true, sensor_type: 'TASHAN_GATHER', selected_sensor: 0, data_unit: 'N', descriptor: 'Fn_F32_1;Ft_F32_1;Fd_U16_1;Px_U32_1', requested_rows: 6, requested_columns: 12, maximum_rows: 6, maximum_columns: 12, fields: ['Fn', 'Ft', 'Fd', 'Px'].map(semantic => ({ semantic, values: [0], element_count: 1, component_count: 1, data_type: 'F32' })) }] } } });
-    const regions = tactileRegions(d);
-    expect(regions.map(r => r.field)).toEqual(['Fn', 'Ft', 'Fd', 'Px']);
-    expect(regions.every(r => r.rows === 1 && r.columns === 1 && r.unit === 'raw')).toBe(true);
-    expect(regionPeak(regions[0])).toBe(0);
+  it('gets sensor model from description without subscribing to native values', () => {
+    expect(sensorModel(device())).toBe('TSSP_HWK');
   });
-  it('does not invent matrix dimensions or treat missing as zero', () => {
-    const d = device({ tactile: { stale: false, age_s: 0, data: { meta, fingers: [{ finger_name: 'thumb', rows: 2, columns: 3, raw: [1, 2], has_online: true, online: false }] } } });
-    const region = tactileRegions(d)[0];
-    expect(region.valid).toBe(false); expect(regionPeak(region)).toBeNull();
-  });
-  it('uses per-field units only when the projected sample matches', () => {
-    const d = device({
-      tactile_sensors: { stale: false, age_s: 0, data: { meta, sensors: [{ finger_name: 'index', available: true, fields: [{ semantic: 'Fn', values: [1.2], element_count: 1, component_count: 1, data_type: 'F32' }] } as never] } },
-      force_fn: { stale: false, age_s: 0, data: { meta, sensors: [{ sensor_name: 'index', present: true, raw: [1.2], valid_values: [true], unit: 'N' }] } },
-    });
-    expect(tactileRegions(d)[0].unit).toBe('N');
-    d.streams.force_fn.data.meta = { ...meta, sequence: '5' };
+});
+describe('single tactile value path', () => {
+  it('uses high-rate SDK units per sensor and preserves an explicit unknown unit', () => {
+    const d = device();
+    d.streams.force_fn.data.units = ['mN'];
+    expect(tactileRegions(d)[0].unit).toBe('mN');
+    d.streams.force_fn.data.units = [''];
     expect(tactileRegions(d)[0].unit).toBe('raw');
+    expect(d.description!.sensors[0].fields[0].unit).toBe('N');
   });
-  it('uses a fixed color scale, separates stale from valid zero, and clips overrange', () => {
+  it('renders the O6 matrix and a valid zero using only low-rate dimensions', () => {
+    const regions = tactileRegions(device());
+    expect(regions).toHaveLength(1);
+    expect(regions[0]).toMatchObject({ rows: 10, columns: 4, unit: 'N', valid: true });
+    expect(regionPeak(regions[0])).toBe(0);
+    expect(regionKey(regions[0])).toBe('force_fn:fn');
+    expect(defaultTactileField(regions, '')).toBe('force_fn:fn');
+  });
+  it('rejects old connection layouts and malformed matrices', () => {
+    const d = device();
+    d.streams.force_fn.data.meta = { ...meta, connection_generation: '3' };
+    expect(tactileRegions(d)).toEqual([]);
+    d.streams.force_fn.data.meta = meta;
+    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [1, 2];
+    expect(tactileRegions(d)[0]).toMatchObject({ valid: false, rows: 0, columns: 0 });
+  });
+  it('preserves an absent sensor slot and invalid points without shifting names', () => {
+    const d = device();
+    const sensor = d.streams.force_fn.data.sensors![0] as { raw: (number | null)[] };
+    sensor.raw = [];
+    expect(regionPeak(tactileRegions(d)[0])).toBeNull();
+    sensor.raw = Array(40).fill(3); sensor.raw[0] = null;
+    expect(tactileRegions(d)[0].values[0]).toBeNull();
+    expect(regionPeak(tactileRegions(d)[0])).toBe(3);
+  });
+  it('does not invent matrices for scalar resultants or three-axis vectors', () => {
+    const d = device(); const layout = d.description!.sensors[0].fields[0];
+    layout.rows = layout.columns = 0; layout.element_count = 1;
+    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [0];
+    expect(tactileRegions(d)[0]).toMatchObject({ rows: 1, columns: 1 });
+    layout.component_count = 3;
+    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [1, 2, 3];
+    expect(tactileRegions(d)[0]).toMatchObject({ rows: 0, columns: 0 });
+  });
+  it('does not subscribe to or display duplicate native payloads', () => {
+    const d = device(); d.streams.tactile_sensors = d.streams.force_fn;
+    expect(tactileRegions(d)).toHaveLength(1);
+  });
+  it('does not apply a sensor-wide grid to a field with a different point count', () => {
+    const d = device(), native = d.description!.sensors[0];
+    native.rows = 10; native.columns = 4; native.layout = Array(40).fill(1);
+    const layout = native.fields[0];
+    layout.rows = layout.columns = 0; layout.element_count = 2;
+    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [3, 7];
+    expect(tactileRegions(d)[0]).toMatchObject({ rows: 0, columns: 0, valid: true });
+    expect(tactileRegions(d)[0].layout).toBeUndefined();
+  });
+  it('keeps offline last values without treating them as live', () => {
+    const d = device(); d.ready = true;
+    const offline = displayDevice(d, false);
+    expect(offline.ready).toBe(false);
+    expect(regionPeak(tactileRegions(offline)[0])).toBeNull();
+    expect(offline.streams.force_fn.data).toBe(d.streams.force_fn.data);
+    expect(d.streams.force_fn.stale).toBe(false);
+  });
+  it('keeps a fixed clipped color scale', () => {
     expect(color(255, 0, 255)).toBe(color(300, 0, 255));
     expect(color(null, 0, 255)).not.toBe(color(0, 0, 255));
   });
 });
 
-
-function descriptorAndForce(): Device {
-  return device({
-    tactile_sensors: { stale: true, age_s: 10, data: { meta: { ...meta, sequence: '1' }, sensors: [{
-      finger_name: 'index', available: true, requested_rows: 1, requested_columns: 1,
-      fields: [{ semantic: 'Fn', values: [1], element_count: 1, component_count: 1, data_type: 'F32' }],
-    } as never] } },
-    force_fn: { stale: false, age_s: 0, data: { meta: { ...meta, sequence: '2' }, sensors: [{
-      sensor_name: 'index', present: true, raw: [99], valid_values: [true], unit: 'N',
-    }] } },
-  });
-}
-
-describe('sample sources and default selection', () => {
-  it('keeps a fresh independent field selectable alongside an old descriptor', () => {
-    const regions = tactileRegions(descriptorAndForce());
-    expect(regions).toHaveLength(2);
-    expect(regions.map(regionKey)).toEqual(['tactile_sensors:Fn', 'force_fn:fn']);
-    expect(regionPeak(regions[0])).toBeNull();
-    expect(regionPeak(regions[1])).toBe(99);
-    expect(defaultTactileField(regions, '')).toBe('force_fn:fn');
-    expect(defaultTactileField(regions, 'tactile_sensors:Fn')).toBe('tactile_sensors:Fn');
-  });
-  it('collapses only matching descriptor projections, not merely matching counters', () => {
-    const d = descriptorAndForce();
-    d.streams.tactile_sensors.stale = false;
-    d.streams.tactile_sensors.data.meta = { ...meta };
-    d.streams.force_fn.data.meta = { ...meta };
-    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [1];
-    expect(tactileRegions(d)).toHaveLength(1);
-    d.streams.force_fn.data.meta = { ...meta, collected_at: { sec: 2, nanosec: 0 } };
-    expect(tactileRegions(d)).toHaveLength(2);
-    expect(tactileRegions(d)[0].unit).toBe('raw');
-    d.streams.force_fn.data.meta = { ...meta, connection_generation: '5' };
-    expect(tactileRegions(d)).toHaveLength(2);
-    d.streams.force_fn.data.meta = { ...meta, origin: 2 };
-    expect(tactileRegions(d)).toHaveLength(2);
-    const missingTime = { ...meta, collected_at: { sec: 0, nanosec: 0 } };
-    d.streams.tactile_sensors.data.meta = missingTime;
-    d.streams.force_fn.data.meta = missingTime;
-    expect(tactileRegions(d)).toHaveLength(2);
-  });
-  it('does not drop different values or different validity under matching sample identifiers', () => {
-    const d = descriptorAndForce();
-    d.streams.tactile_sensors.data.meta = meta;
-    d.streams.tactile_sensors.stale = false;
-    d.streams.force_fn.data.meta = meta;
-    expect(tactileRegions(d)).toHaveLength(2);
-    (d.streams.force_fn.data.sensors![0] as { raw: number[] }).raw = [1];
-    d.streams.force_fn.data.meta = { ...meta, valid: false };
-    expect(tactileRegions(d)).toHaveLength(2);
-  });
-  it('prefers real matrices to vector aliases and preserves explicit selection', () => {
-    const d = descriptorAndForce();
-    d.streams.tactile = { stale: false, age_s: 0, data: { meta, fingers: [{
-      finger_name: 'index', rows: 12, columns: 6, raw: Array(72).fill(0), has_online: true, online: true,
-    }] } };
-    const regions = tactileRegions(d);
-    expect(defaultTactileField(regions, '')).toBe('tactile:matrix');
-    expect(defaultTactileField(regions, 'force_fn:fn')).toBe('force_fn:fn');
-    expect(regionPeak(regions[0])).toBe(0);
-  });
-  it('keeps descriptor matrices as the default without inventing scalar geometry', () => {
-    const d = descriptorAndForce();
-    const sensor = d.streams.tactile_sensors.data.sensors![0] as import('./types').Sensor;
-    sensor.requested_rows = 10; sensor.requested_columns = 4;
-    sensor.fields[0].values = Array(40).fill(0); sensor.fields[0].element_count = 40;
-    d.streams.tactile_sensors.stale = false;
-    const regions = tactileRegions(d);
-    expect(defaultTactileField(regions, '')).toBe('tactile_sensors:Fn');
-    expect(regions[0].rows).toBe(10);
-    expect(regions[1].rows).toBe(0);
-  });
+it('expands static occupancy only for rendering and retains packed raw values', async () => {
+  const { regionCells } = await import('./data');
+  const region = { rows: 2, columns: 3, layout: [0,1,0,1,0,1], values: [0,4,8], componentCount: 1 } as Region;
+  expect(regionCells(region)).toEqual([null,0,null,4,null,8]);
+  expect(region.values).toEqual([0,4,8]);
+  expect(regionCells({ ...region, componentCount: 3, values: [3,4,0, 0,0,0, 0,0,8] })).toEqual([null,5,null,0,null,8]);
+  expect(regionCells({ ...region, layout: undefined })).toBeUndefined();
 });
 
-describe('offline views', () => {
-  it('invalidates every live stream without mutating or discarding the last sample', () => {
-    const original = descriptorAndForce();
-    original.ready = true;
-    const offline = displayDevice(original, false);
-    expect(offline.ready).toBe(false);
-    expect(Object.values(offline.streams).every(s => s.stale)).toBe(true);
-    expect(tactileRegions(offline).every(r => regionPeak(r) === null)).toBe(true);
-    expect(offline.streams.force_fn.data).toBe(original.streams.force_fn.data);
-    expect(original.streams.force_fn.stale).toBe(false);
-    expect(displayDevice(original, true)).toBe(original);
-    expect(regionPeak(tactileRegions(displayDevice(original, true))[1])).toBe(99);
-  });
+it('renders stamped axis-major XYZ as per-point vectors without replacing nulls', () => {
+  const d = device();
+  d.description!.sensors[0].fields = [{ semantic: 'xyz', unit: 'raw', encoding: 'I16', element_count: 2, component_count: 3, rows: 0, columns: 0 }];
+  d.streams.force_xyz = { age_s: 0, stale: false, data: {
+    meta, header: { stamp: meta.collected_at, frame_id: '' },
+    sensors: [{ raw: [3, null, 4, null, 0, null] }],
+  } };
+  const [region] = tactileRegions(d);
+  expect(region.values).toEqual([3, 4, 0, null, null, null]);
+  expect(regionPeak(region)).toBe(5);
 });

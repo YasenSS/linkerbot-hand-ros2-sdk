@@ -36,10 +36,11 @@ class Viewer:
 
 @dataclass
 class Metadata:
-    capabilities: dict | None
+    description: dict | None
     catalog: ModelCatalog
     connection: dict
     version: int
+    device_info: dict | None
     encoded: str
 
 
@@ -154,13 +155,15 @@ class Publication:
         devices, identities = {}, {}
         for value in values:
             name = value["id"]
-            caps, connection = value.pop("capabilities"), value.pop("connection")
+            caps, connection = value.pop("description"), value.pop("connection")
+            info = value.pop("device_info")
             metadata = self.metadata.get(name)
             if (
                 metadata is None
                 or metadata.catalog is not catalog
-                or metadata.capabilities is not caps
+                or metadata.description is not caps
                 or metadata.connection != connection
+                or metadata.device_info is not info
             ):
                 self.metadata_version += 1
                 metadata = Metadata(
@@ -168,11 +171,13 @@ class Publication:
                     catalog,
                     connection,
                     self.metadata_version,
+                    info,
                     encode(
                         {
-                            "capabilities": caps,
+                            "description": caps,
                             "connection": connection,
-                            "model": catalog.describe(caps),
+                            "device_info": info,
+                            "model": catalog.describe(caps, info),
                         }
                     )[1:-1],
                 )

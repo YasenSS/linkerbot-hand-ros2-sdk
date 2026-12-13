@@ -150,3 +150,31 @@ def test_cache_change_worker_rejects_invalid_rates(value):
 
     with pytest.raises(ValueError, match="rate_hz"):
         worker.start(value)
+
+
+def test_high_rate_cache_worker_avoids_idle_polling_but_wakes_immediately():
+    timeouts = []
+    enough = threading.Event()
+
+    def wait_for_change(timeout_s):
+        timeouts.append(timeout_s)
+        if len(timeouts) >= 4:
+            enough.set()
+            time.sleep(timeout_s)
+            return False
+        return True
+
+    worker = CacheChangeWorker(
+        wait_for_change,
+        lambda: None,
+        name="cache-change-high-rate",
+    )
+    started = time.monotonic()
+    worker.start(3000.0)
+    try:
+        assert enough.wait(0.2)
+        assert time.monotonic() - started < 0.1
+    finally:
+        worker.stop(0.5)
+    # No 333 us timeout loop: notifications still bypass the idle interval.
+    assert all(0.005 < value <= 0.01 for value in timeouts[:4])

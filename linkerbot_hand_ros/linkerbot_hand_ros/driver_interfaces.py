@@ -6,26 +6,18 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import replace
 from typing import Any
 
-from diagnostic_msgs.msg import DiagnosticArray
-from linkerbot_hand import (
-    AngleFeedbackPolicy,
-    DeviceCapabilities,
-    HandDevice,
-    HandSnapshot,
-    LifecycleError,
-    SampleProjection,
-    TelemetrySemantic,
-)
+from diagnostic_msgs.msg import DiagnosticArray, KeyValue
+from linkerbot_hand import AngleFeedbackPolicy, HandDevice, HandSnapshot, LifecycleError
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
 from rclpy.lifecycle import LifecycleNode
 
 from .cache_change_worker import CacheChangeWorker
 from .callback_gate import CallbackGate
 from .command_interface import CommandInterface
-from .diagnostics import build_diagnostic_status
+from .diagnostics import build_diagnostic_status, build_fault_diagnostics
 from .driver_config import DriverConfiguration
 from .management import ManagementInterface
 from .metrics import DriverMetrics
@@ -54,7 +46,6 @@ class DriverInterfaces:
         self._is_active = is_active
         self._error_text = error_text
         self._metrics = DriverMetrics()
-        self._capability_callback_group = MutuallyExclusiveCallbackGroup()
         self._diagnostic_callback_group = MutuallyExclusiveCallbackGroup()
         # Callbacks outside the lifecycle control group run concurrently with
         # lifecycle transitions, so they must be drained before destruction.
@@ -64,8 +55,6 @@ class DriverInterfaces:
         self.management: ManagementInterface | None = None
         self.diagnostic_publisher: Any | None = None
         self._last_snapshot: HandSnapshot | None = None
-        self._sensor_probe_generation: int | None = None
-        self._sensor_variant: str | None = None
         self._state_worker = CacheChangeWorker(
             self.wait_and_publish_cached_state,
             self.publish_cached_state,
@@ -75,7 +64,7 @@ class DriverInterfaces:
             self.publish_command_status,
             name=f"{node.get_name()}-command-status",
         )
-        self.capability_timer: Any | None = None
+        self.description_timer: Any | None = None
         self.diagnostic_timer: Any | None = None
 
     def create(self) -> None:
@@ -89,10 +78,8 @@ class DriverInterfaces:
         self._require_management().activate()
         self._require_commands().activate(capabilities)
         self._require_snapshot().reset()
-        self._sensor_probe_generation = None
-        self._sensor_variant = None
         self._last_snapshot = None
-        self._require_snapshot().publish_capabilities(capabilities)
+        self._require_snapshot().publish_description(capabilities)
         self.apply_rates(self._configuration)
         self.publish_cached_state()
         self._state_worker.start(self._configuration.publish_rate_hz)
@@ -137,13 +124,13 @@ class DriverInterfaces:
             enabled=True,
         )
         self._set_timer_rate(
-            self.capability_timer,
+            self.description_timer,
             10.0,
             enabled=self._is_active(),
         )
 
-    def publish_capabilities(self, capabilities: DeviceCapabilities) -> None:
-        self._require_snapshot().publish_capabilities(capabilities)
+    def publish_description(self, capabilities: DeviceCapabilities) -> None:
+        self._require_snapshot().publish_description(capabilities)
 
     def publish_cached_state(self) -> None:
         """Read only immutable SDK memory and publish changed sample signatures."""
@@ -192,13 +179,32 @@ class DriverInterfaces:
         self,
         snapshot: HandSnapshot,
     ) -> None:
+        capabilities = self._profile_for_generation(
+            self._device(), snapshot.connection_generation
+        )
+        if capabilities is None:
+            return
+        source = getattr(snapshot.angles, "_source", None)
         publications = self._require_snapshot().publish_snapshot(
             snapshot,
-            ros_now_ns=self._node.get_clock().now().nanoseconds,
             angle_feedback_policy=self._configuration.polling_plan.angle_feedback,
+            angle_origin=source.meta.origin if source is not None else None,
+            capabilities=capabilities,
+            clock_revision=getattr(
+                getattr(self._node, "_collection_clock", None), "revision", 0
+            ),
         )
         if publications:
             self._metrics.record_state_success()
+
+    @staticmethod
+    def _profile_for_generation(
+        device: HandDevice, generation: int
+    ) -> DeviceCapabilities | None:
+        capabilities = device._get_profile()
+        if device.get_snapshot().connection_generation != generation:
+            return None
+        return capabilities
 
     def _record_state_error(self, error: Exception) -> None:
         self._metrics.record_state_error(error)
@@ -207,7 +213,7 @@ class DriverInterfaces:
             throttle_duration_sec=5.0,
         )
 
-    def publish_runtime_capabilities(self) -> None:
+    def publish_runtime_description(self) -> None:
         """Publish capability changes and identify descriptor sensors once per connection."""
 
         with self._gate.admit() as admitted:
@@ -215,42 +221,13 @@ class DriverInterfaces:
                 return
             try:
                 device = self._device()
-                capabilities = device.get_capabilities()
-                channel = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
-                if (
-                    not capabilities.identity.sensor_variant
-                    and channel
-                    and channel.device_queried
-                    and channel.payload_projection
-                    is SampleProjection.TACTILE_DESCRIPTOR
-                ):
-                    snapshot = device.get_snapshot()
-                    generation = snapshot.connection_generation
-                    force = snapshot.force
-                    if self._sensor_probe_generation != generation:
-                        self._sensor_probe_generation = generation
-                        self._sensor_variant = None
-                    if (
-                        force
-                        and force.meta.valid
-                        and force.meta.connection_generation == generation
-                    ):
-                        types = dict.fromkeys(
-                            sensor.metadata.sensor_type for sensor in force.sensors
-                        )
-                        if types:
-                            if len(types) > 1:
-                                types.pop("NO_SENSOR", None)
-                            self._sensor_variant = ", ".join(types)
-                    if self._sensor_variant:
-                        capabilities = replace(
-                            capabilities,
-                            identity=replace(
-                                capabilities.identity,
-                                sensor_variant=self._sensor_variant,
-                            ),
-                        )
-                self._require_snapshot().publish_capabilities_if_changed(capabilities)
+                generation = device.get_snapshot().connection_generation
+                capabilities = self._profile_for_generation(device, generation)
+                if capabilities is None:
+                    return
+                self._require_snapshot().publish_description_if_changed(
+                    capabilities, connection_generation=generation
+                )
             except Exception as error:
                 self._node.get_logger().error(
                     f"capability publication failed: {self._error_text(error)}",
@@ -269,21 +246,48 @@ class DriverInterfaces:
             )
 
     def publish_diagnostics(self) -> None:
-        """Publish diagnostics from ``get_health()`` and no other SDK state call."""
+        """Read the latest SDK caches independently of ROS state publication."""
 
         with self._gate.admit() as admitted:
             if not admitted or self.diagnostic_publisher is None:
                 return
             try:
+                device = self._device()
+                snapshot = device.get_snapshot()
+                health = device.get_health()
                 status = build_diagnostic_status(
                     node_name=self._node.get_fully_qualified_name(),
                     model=self._configuration.model,
                     active=self._is_active(),
-                    health=self._device().get_health(),
+                    health=health,
+                    verbose=self._node.get_parameter("diagnostics_verbose").value,
+                    driver_metrics=self._metrics.snapshot(),
                 )
+                echo = getattr(self._node, "_angle_echo", None)
+                if echo is not None:
+                    status.values.extend(
+                        KeyValue(key=k, value=v) for k, v in echo.status().items()
+                    )
                 message = DiagnosticArray()
                 message.header.stamp = self._node.get_clock().now().to_msg()
                 message.status = [status]
+                message.status.extend(
+                    build_fault_diagnostics(
+                        node_name=self._node.get_fully_qualified_name(),
+                        model=self._configuration.model,
+                        snapshot=snapshot,
+                        force_stale=not self._require_snapshot().faults_are_current(
+                            snapshot,
+                            getattr(
+                                getattr(self._node, "_collection_clock", None),
+                                "revision",
+                                0,
+                            ),
+                        ),
+                        capabilities=self._configuration.declared_capabilities,
+                        health=health,
+                    )
+                )
                 self.diagnostic_publisher.publish(message)
             except Exception as error:
                 self._node.get_logger().error(
@@ -299,9 +303,9 @@ class DriverInterfaces:
                 worker.stop(timeout_s)
             except BaseException as error:
                 errors.append(error)
-        if self.capability_timer is not None:
+        if self.description_timer is not None:
             try:
-                self.capability_timer.cancel()
+                self.description_timer.cancel()
             except BaseException as error:
                 errors.append(error)
         if errors:
@@ -341,7 +345,7 @@ class DriverInterfaces:
                 cause=errors[0],
             )
         for timer_name in (
-            "capability_timer",
+            "description_timer",
             "diagnostic_timer",
         ):
             timer = getattr(self, timer_name)
@@ -385,7 +389,7 @@ class DriverInterfaces:
         self.commands = CommandInterface(
             self._node,
             device=self._device,
-            is_active=self._is_active,
+            is_active=self._commands_allowed,
             on_accepted=self._metrics.record_command_success,
             on_error=self._record_command_error,
             shutdown_timeout_s=self._configuration.device_config.shutdown_timeout_s,
@@ -394,7 +398,7 @@ class DriverInterfaces:
             self._node,
             capabilities=self._configuration.declared_capabilities,
             device=self._device,
-            is_active=self._is_active,
+            is_active=self._commands_allowed,
             track=self._require_commands().track,
             shutdown_timeout_s=self._configuration.device_config.shutdown_timeout_s,
             worker_capacity=(self._configuration.device_config.discrete_queue_capacity),
@@ -407,12 +411,14 @@ class DriverInterfaces:
             STATE_QOS,
             event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
         )
-        self.capability_timer = self._node.create_timer(
+        self.description_timer = self._node.create_timer(
             0.1,
-            self.publish_runtime_capabilities,
-            callback_group=self._capability_callback_group,
+            self.publish_runtime_description,
+            # Metadata discovery can create/remove lifecycle publishers. Share
+            # the lifecycle control group so managed-entity iteration is stable.
+            callback_group=self._node.default_callback_group,
         )
-        self.capability_timer.cancel()
+        self.description_timer.cancel()
         self.diagnostic_timer = self._node.create_timer(
             self._timer_period(self._configuration.diagnostic_rate_hz),
             self.publish_diagnostics,
@@ -425,6 +431,10 @@ class DriverInterfaces:
         exception = error if isinstance(error, Exception) else RuntimeError(str(error))
         self._metrics.record_command_error(exception)
         self._node.get_logger().error(f"command rejected: {self._error_text(error)}")
+
+    def _commands_allowed(self):
+        echo = getattr(self._node, "_angle_echo", None)
+        return self._is_active() and not (echo is not None and echo.enabled)
 
     def _require_snapshot(self) -> SnapshotPublisher:
         if self.snapshot is None:

@@ -6,13 +6,13 @@ PACKAGE_NAME = "linkerbot_hand_ros"
 
 setup(
     name=PACKAGE_NAME,
-    version="2.0.0",
+    version="3.0.0",
     packages=find_packages(exclude=("tests",)),
     data_files=[
         ("share/ament_index/resource_index/packages", [f"resource/{PACKAGE_NAME}"]),
         (
             f"share/{PACKAGE_NAME}",
-            ["package.xml", "LICENSE", "README.md", "README_zh.md"],
+            ["package.xml", "README.md", "README_zh.md", "LICENSE"],
         ),
         (f"share/{PACKAGE_NAME}/launch", glob("launch/*.launch.py")),
         (f"share/{PACKAGE_NAME}/config", glob("config/*.yaml")),

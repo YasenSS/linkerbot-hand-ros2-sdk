@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { heatRgb } from './data';
+import { heatRgb, regionCells } from './data';
 import type { Region } from './types';
 
 // Visual bounds are measured in the distal link frame, including GLTF node transforms.
@@ -66,7 +66,9 @@ export function createPad(link: THREE.Object3D, visuals: THREE.Object3D[], axis:
 }
 
 export function paintPad(pad: NonNullable<ReturnType<typeof createPad>>, region: Region, min: number, max: number) {
-  const { rows, columns, values } = region;
+  const { rows, columns } = region;
+  const values = regionCells(region);
+  if (!values) return false;
   if (values.length < 2 || values.length > 4096 || rows * columns !== values.length ||
       !Number.isInteger(rows) || !Number.isInteger(columns) || rows < 1 || columns < 1) return false;
   let texture = pad.samples.value;
@@ -88,7 +90,7 @@ export function paintPad(pad: NonNullable<ReturnType<typeof createPad>>, region:
     bytes[offset] = rgb >> 16;
     bytes[offset + 1] = (rgb >> 8) & 255;
     bytes[offset + 2] = rgb & 255;
-    bytes[offset + 3] = live && value !== null && (value === 0 || value <= min) ? 0 : 255;
+    bytes[offset + 3] = region.layout?.[index] === 0 ? 0 : live && value !== null && (value === 0 || value <= min) ? 0 : 255;
   }
   texture.needsUpdate = true;
   pad.enabled.value = true;

@@ -64,6 +64,9 @@ def _parameters(**overrides):
                 "ys",
                 "zs",
                 "t",
+                "x",
+                "y",
+                "z",
             )
         },
         "temperature_hz": 0.0,
@@ -300,7 +303,8 @@ def test_polling_validation_rejects_a_runtime_disabled_channel():
 
     import dataclasses
 
-    from linkerbot_hand import PollingPlan, TelemetrySemantic, get_declared_capabilities
+    from linkerbot_hand import PollingPlan, TelemetrySemantic
+    from linkerbot_hand.capabilities.registry import get_declared_capabilities
     from linkerbot_hand_ros.driver_config import validate_polling_plan
 
     capabilities = get_declared_capabilities("o6", side="right")

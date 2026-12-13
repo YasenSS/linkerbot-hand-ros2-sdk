@@ -45,6 +45,36 @@ async def send_target(self, target):
 
 超时按经过的实际时间计算，不受暂停的 ROS 仿真时间影响。取消 Future 只取消等待，
 超时或取消都不会撤回已发布命令。先销毁客户端再销毁 Node，未完成等待会以 `RuntimeError` 失败。
+
+`command_semantics=("angles",)` 只选择角度命令。默认选择下，原始命令发布者在收到身份已验证的能力消息后按支持项创建；能力更新后，客户端会移除不再支持的命令发布者。
 协议终态不代表机械到位；示例中的 `status` 还需检查失败/覆盖等 stage。
 
 [返回总览](getting_started.md) · [English](../client_waits.md)
+
+## 配置服务调用
+
+`HandCommandClient` 仅处理角度、速度、电流限制、转矩限制和设备支持的转矩/模式命令。
+加速度、运动时间、限位补偿和增益的配置发布方法已经移除，改用对应的 `set_*` ROS 服务。
+仅型号支持时才提供服务；反复调用时复用同一个 service client：
+
+```python
+from rclpy.callback_groups import ReentrantCallbackGroup
+from linkerbot_hand_msgs.srv import SetRawValues
+
+config_group = ReentrantCallbackGroup()  # 与所属节点一起保留。
+setter = node.create_client(
+    SetRawValues,
+    f"{driver_root}/set_accelerations",
+    callback_group=config_group,
+)
+# 所属节点应持续 spin；raw_values 必须是本型号的完整数组。
+if setter.service_is_ready():
+    future = setter.call_async(SetRawValues.Request(raw=list(raw_values)))
+    # 在完成回调中先检查 future.result().accepted/error_code。
+    # 成功响应提供 command_id，不是 CommandPublication。
+```
+
+不要阻塞 executor 回调或嵌套 spin。需要最终结果时，先订阅 `command/status` 并有界缓存
+近期状态，防止完成通知先于服务响应到达。服务命令 `client_id=0`，按响应 `command_id`
+关联，不能沿用客户端自己的 user_sequence 等待方法。协议不支持 ACK 时 DISPATCHED
+即为成功终态；ACK 也不代表机械到位。配置调用不会隐式保存 Flash。

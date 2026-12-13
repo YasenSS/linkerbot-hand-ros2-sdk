@@ -3,7 +3,7 @@ import { mergeState, type StateDevice } from './state';
 import type { Device } from './types';
 const sample = (sequence: string) => ({meta: {sequence}, raw: [0]}) as Device['history'][number];
 const initial = (): StateDevice => ({id: 'left', epoch: 'a', generation: '1', detail: true,
-  capabilities: {revision: 'v1'} as Device['capabilities'], connection: {angles_hz: 50},
+  device_info: {serial_number: 'device-1'} as Device['device_info'], description: {model: 'O6'} as Device['description'], connection: {angles_hz: 50},
   model: {available: true}, streams: {}, statuses: [], target: [1], ready: true,
   history_reset: true, history: [sample('1')]});
 
@@ -12,7 +12,8 @@ describe('shared state protocol', () => {
     const first = mergeState([], [initial()]);
     const second = mergeState(first, [{id: 'left', epoch: 'a', generation: '1', detail: true,
       streams: {}, history: [sample('2')], target: null}]);
-    expect(second[0].capabilities?.revision).toBe('v1');
+    expect(second[0].description?.model).toBe('O6');
+    expect(second[0].device_info?.serial_number).toBe('device-1');
     expect(second[0].connection.angles_hz).toBe(50);
     expect(second[0].model.available).toBe(true);
     expect(second[0].target).toBeNull();
@@ -41,8 +42,8 @@ describe('shared state protocol', () => {
     expect(overview[0].streams).toEqual({});
     expect(overview[0].target).toBeNull();
     expect(mergeState(overview, [])).toEqual([]);
-    const returned = mergeState([], [{id: 'left', epoch: 'c', generation: '1', detail: false, capabilities: null}]);
-    expect(returned[0].capabilities).toBeNull();
+    const returned = mergeState([], [{id: 'left', epoch: 'c', generation: '1', detail: false, description: null}]);
+    expect(returned[0].description).toBeNull();
     expect(returned[0].model.available).toBe(false);
   });
 });
@@ -52,5 +53,5 @@ it('clears tactile history when the same endpoint reuses its generation', () => 
   first[0].tactile_history = [{key:'thumb', points:[{at:performance.now()/1000, value:5}]} as NonNullable<Device['tactile_history']>[number]];
   const [next] = mergeState(first, [{id:'left', epoch:'restarted', generation:'1', detail:true}]);
   expect(next.tactile_history).toEqual([]);
-  expect(next.capabilities).toBe(first[0].capabilities);
+  expect(next.description).toBe(first[0].description);
 });

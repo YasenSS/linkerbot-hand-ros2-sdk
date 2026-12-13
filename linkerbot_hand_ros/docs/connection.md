@@ -38,6 +38,10 @@ configured for FD at the correct arbitration rate.
 
 MiniCANFD requires the vendor driver and `libcanbus.so` (Linux) or `HCanbus.dll` (Windows). PCAN requires PCANBasic and its driver; SLCAN FD requires verified CANable 2.0 FD firmware. Match library architecture to the Python process.
 
+The MiniCANFD library is needed only when using that backend. `LINKERBOT_CANFD_LIB`
+is an optional override for a custom library location; a system-installed library
+needs no environment variable. SocketCAN, PCAN and SLCAN do not use it.
+
 Linux adapters exposed as `can0` use SocketCAN. SDK adapter support on Windows does not establish a validated Windows ROS deployment.
 
 ## Choose a connection method

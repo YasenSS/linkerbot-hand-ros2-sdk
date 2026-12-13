@@ -1,15 +1,15 @@
 import { XYDirection } from './ForceDirection';
 import { useState } from 'react';
-import layout from '../../linkerbot_hand_gui/resources/yuanchu-points.json';
 import { finite, format } from './data';
 import type { Region } from './types';
 
-// Point order and sensor-plane orientation from the branch's MIT-licensed tactile_plot.py.
+// Static occupancy and packed point order come from SDK discovery.
 export function YuanChuPoints({ region }: { region: Region }) {
   const [component, setComponent] = useState('Z');
   const [selected, setSelected] = useState(0);
   const live = region.valid && !region.stale;
-  const points = layout.map(([row, col], i) => {
+  const positions = (region.layout || []).flatMap((present, i) => present ? [[Math.floor(i / region.columns), i % region.columns]] : []);
+  const points = positions.map(([row, col], i) => {
     const [x, y, z] = region.values.slice(3 * i, 3 * i + 3);
     const value = component === 'X' ? x : component === 'Y' ? y : component === 'Z' ? z :
       finite(x) && finite(y) && finite(z) ? Math.hypot(x, y, z) : null;
@@ -17,7 +17,8 @@ export function YuanChuPoints({ region }: { region: Region }) {
   });
   const scale = Math.max(0.001, ...points.map(p => Math.abs(p.value ?? 0)));
   const arrowScale = Math.max(0.001, ...points.map(p => Math.hypot(p.x ?? 0, p.y ?? 0)));
-  const point = points[selected];
+  const point = points[selected] || points[0];
+  if (!point) return <p>触点布局未知</p>;
   return <div><label>着色分量 <select value={component} onChange={e => setComponent(e.target.value)}>
     {['X', 'Y', 'Z', '模长'].map(c => <option key={c}>{c}</option>)}
   </select></label><svg viewBox="-20 -20 280 200" aria-label="元触指尖 19 点，箭头为 XY 分量">
