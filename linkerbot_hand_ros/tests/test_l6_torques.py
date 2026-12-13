@@ -19,7 +19,7 @@ from linkerbot_hand_ros.qos import STATE_QOS
 from rclpy.lifecycle import TransitionCallbackReturn
 from rclpy.parameter import Parameter
 
-from linkerbot_hand_msgs.msg import HandRawCommand, HandTelemetry, SampleMetadata
+from linkerbot_hand_msgs.msg import HandRawCommand, HandStateTelemetry
 
 rig = test_limit_compensations.rig
 sdk_rig = test_raw_reads.rig
@@ -48,7 +48,7 @@ def test_torque_entities_follow_separate_command_and_telemetry_capabilities(
     ).successful
     assert node.trigger_configure() == TransitionCallbackReturn.SUCCESS
     device = node._require_device()
-    capabilities = device.get_capabilities()
+    capabilities = device._get_profile()
     assert builder.runtime_factories[-1].calls == 0
     assert (
         TelemetrySemantic.TORQUES in node._interfaces.snapshot._telemetry_publishers
@@ -103,12 +103,12 @@ def test_l6_torque_modes_keep_fifo_order_and_report_queue_full(rig, monkeypatch)
 def test_l6_torque_write_echo_and_fresh_sdk_query_project_over_dds(sdk_rig):
     rig = sdk_rig
     device = rig.driver._require_device()
-    capability = device.get_capabilities().telemetry_channel(TelemetrySemantic.TORQUES)
+    capability = device._get_profile().telemetry_channel(TelemetrySemantic.TORQUES)
     assert not capability.device_measured and capability.device_queried
     client = HandCommandClient(rig.consumer)
     states = []
     subscription = rig.consumer.create_subscription(
-        HandTelemetry, "/linkerbot_hand/state/torques", states.append, STATE_QOS
+        HandStateTelemetry, "/linkerbot_hand/state/torques", states.append, STATE_QOS
     )
     try:
         rig.spin_until(
@@ -132,32 +132,30 @@ def test_l6_torque_write_echo_and_fresh_sdk_query_project_over_dds(sdk_rig):
         assert not any(
             message == ("read", TelemetrySemantic.TORQUES) for message in rig.peer.sent
         )
-        rig.spin_until(lambda: any(s.meta.valid for s in states))
-        echo = next(s for s in states if s.meta.valid)
+        rig.spin_until(lambda: bool(states))
+        echo = states[-1]
         assert list(echo.raw) == [17] * 6
-        assert echo.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
-        assert not echo.device_measured and echo.device_queried
-        assert echo.raw_unit == "count"
-        assert echo.raw_scale_note == capability.raw_scale_note
-        assert echo.unit_confidence == capability.unit_confidence.value
-        assert echo.meta.connection_generation == 1
+        assert echo.unit == (capability.raw_unit or "")
+        assert not capability.device_measured and capability.device_queried
+        assert capability.raw_unit == "count" and capability.raw_scale_note
+        assert not hasattr(echo, "meta")
 
         # There is no ROS get_torques service; use the SDK query to refresh its
         # cache and verify the ROS state publisher consumes that same sample.
         rig.peer.value = 255
         sample = device.get_torques(timeout=0.5)
         assert rig.peer.sent[-1] == ("read", TelemetrySemantic.TORQUES)
-        assert sample.meta.sequence > echo.meta.sequence
-        rig.spin_until(
-            lambda: any(s.meta.sequence == sample.meta.sequence for s in states)
-        )
-        state = next(s for s in states if s.meta.sequence == sample.meta.sequence)
+
+        def matches_sample(message):
+            return (message.header.stamp.sec, message.header.stamp.nanosec) == (
+                sample.meta.collected_at.sec,
+                sample.meta.collected_at.nanosec,
+            )
+
+        rig.spin_until(lambda: any(matches_sample(s) for s in states))
+        state = next(s for s in states if matches_sample(s))
         assert list(state.raw) == [255] * 6
-        assert list(state.channel_names) == list(capability.channels)
-        assert not state.device_measured and state.device_queried
-        assert state.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
-        assert state.meta.valid and not state.meta.stale
-        assert state.meta.connection_generation == sample.meta.connection_generation
+        assert state.unit == (capability.raw_unit or "") and not hasattr(state, "meta")
         assert all(
             channel.requested_hz == 0 for channel in device.get_health().channels
         )

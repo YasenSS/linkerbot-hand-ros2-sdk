@@ -5,12 +5,12 @@ Applications use `HandCommandClient` and `linkerbot_hand_msgs`; the driver's
 
 ## Startup and readiness
 
-1. Configure the driver and read declared capabilities.
+1. Configure the driver and wait for driver configuration.
 2. Activate; wait for verified identity, device information and operational diagnostics.
 3. Obtain a valid angle baseline from the current connection generation; check faults and application safety conditions.
 4. Enable target production.
 
-Use capabilities for joint names/order, percent endpoints, raw ranges and supported
+Use `client.joint_names` for joint order; the driver validates ranges and supported
 commands/telemetry. `is_ready("angles")` also checks the specified driver's active state
 and command endpoint ownership. Readiness does not establish device health or mechanical
 safety; see [client waits](client_waits.md) for expiry and executor requirements.
@@ -37,16 +37,16 @@ control and the [async example](examples.md#runnable-python-client) for occasion
 
 Correlate topic status by `(client_id, user_sequence)` and service writes by returned
 `command_id`. Direct subscribers iterate batch `statuses[]`; the client expands batches
-and filters its own client ID. `transitions[]` preserves stage history for latency analysis.
+and filters its own client ID. transitions is empty by default; enable publish_command_history for detailed latency analysis.
 
 ## Feedback and arrival
 
 For each `HandJointState`, require:
 
-- Valid, non-stale metadata in the current connection generation.
-- Joint names matching verified capabilities exactly.
-- Appropriate per-axis `percent_valid` or `physical_rad_valid` masks.
-- A new `meta.sequence` for a new device sample; validity changes may publish the same sequence.
+- Nonzero sequence, a fresh collection timestamp and the current connection generation.
+- Raw shape/order matching verified client.joint_names.
+- Derived percent/rad only from complete trusted mappings.
+- A new sequence for each new acquisition; cache reads are not new samples.
 
 Evaluate tolerance and settle time only with fresh valid samples. Reset the arrival
 window on missing/stale feedback, disconnection or a generation change. Raw, percent

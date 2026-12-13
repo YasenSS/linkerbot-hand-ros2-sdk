@@ -8,7 +8,6 @@ from dataclasses import dataclass, fields, replace
 
 from linkerbot_hand import (
     AngleFeedbackPolicy,
-    DeviceCapabilities,
     DeviceConfig,
     HandSide,
     PollingPlan,
@@ -16,9 +15,10 @@ from linkerbot_hand import (
     TelemetrySemantic,
     TransportKind,
     ValidationError,
-    get_declared_capabilities,
 )
 from linkerbot_hand.capabilities.polling import resolve_poll_rates
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 
 from .transport_config import TransportConfiguration, parse_transport_configuration
 
@@ -38,6 +38,9 @@ POLL_RATE_PARAMETERS: Mapping[str, TelemetrySemantic] = {
     "force_ys_hz": TelemetrySemantic.FORCE,
     "force_zs_hz": TelemetrySemantic.FORCE,
     "force_t_hz": TelemetrySemantic.FORCE,
+    "force_x_hz": TelemetrySemantic.FORCE,
+    "force_y_hz": TelemetrySemantic.FORCE,
+    "force_z_hz": TelemetrySemantic.FORCE,
     "temperature_hz": TelemetrySemantic.TEMPERATURES,
     "current_hz": TelemetrySemantic.CURRENTS,
     "faults_hz": TelemetrySemantic.FAULTS,
@@ -81,8 +84,17 @@ IDENTITY_PARAMETERS = frozenset(
         "hop_brs",
     }
 )
-STATIC_PARAMETERS = IDENTITY_PARAMETERS | DEVICE_CONFIG_PARAMETERS
-DRIVER_PARAMETERS = frozenset((*STATIC_PARAMETERS, *RUNTIME_RATE_PARAMETERS))
+STATIC_PARAMETERS = (
+    IDENTITY_PARAMETERS | DEVICE_CONFIG_PARAMETERS | {"publish_joint_states"}
+)
+DRIVER_PARAMETERS = frozenset(
+    (
+        *STATIC_PARAMETERS,
+        *RUNTIME_RATE_PARAMETERS,
+        "publish_command_history",
+        "diagnostics_verbose",
+    )
+)
 
 ParameterReader = Callable[[str], object]
 

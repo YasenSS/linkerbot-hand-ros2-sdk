@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { LiveTargets } from './liveTargets';
 afterEach(() => vi.useRealTimers());
-it('keeps only the latest target, spaces calls, and stops when input stops', async () => {
+it('sends only the latest target immediately after completion, without a rate cap', async () => {
   vi.useFakeTimers();
   let finish!: (ok: boolean) => void;
   const send = vi.fn().mockImplementationOnce(() => new Promise<boolean>(r => { finish = r; })).mockResolvedValue(true);
@@ -9,9 +9,7 @@ it('keeps only the latest target, spaces calls, and stops when input stops', asy
   queue.offer(1); await vi.advanceTimersByTimeAsync(0);
   queue.offer(2); queue.offer(3); await vi.advanceTimersByTimeAsync(1000);
   expect(send.mock.calls).toEqual([[1]]);
-  finish(true); await vi.advanceTimersByTimeAsync(39);
-  expect(send).toHaveBeenCalledTimes(1);
-  await vi.advanceTimersByTimeAsync(1);
+  finish(true); await vi.advanceTimersByTimeAsync(0);
   expect(send.mock.calls).toEqual([[1], [3]]);
   await vi.advanceTimersByTimeAsync(1000);
   expect(send).toHaveBeenCalledTimes(2);
@@ -41,7 +39,7 @@ it('pause clears pending and drains only the running call', async () => {
   queue.close(); queue.offer(3); await vi.advanceTimersByTimeAsync(1000);
   expect(send).toHaveBeenCalledTimes(1);
 });
-it('close cancels both pre-dispatch work and scheduled timers', async () => {
+it('close cancels pre-dispatch work and pending targets', async () => {
   vi.useFakeTimers();
   const send = vi.fn().mockResolvedValue(true);
   const queue = new LiveTargets(send);
@@ -54,7 +52,7 @@ it('close cancels both pre-dispatch work and scheduled timers', async () => {
 });
 it('cancels a target even before the dispatch microtask starts', async () => {
   const send = vi.fn().mockResolvedValue(true);
-  const queue = new LiveTargets(send, 0);
+  const queue = new LiveTargets(send);
   queue.offer(1);
   await queue.drain();
   expect(send).not.toHaveBeenCalled();

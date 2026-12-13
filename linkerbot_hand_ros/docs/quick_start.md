@@ -52,7 +52,7 @@ colcon reuses Ubuntu-provided setuptools/wheel. Do not upgrade setuptools with p
 
 ## 2. Install the latest main sources
 
-Clone the sources from GitHub. Install Transport before Hand Python, then build ROS messages,
+Gitea access is required. Install Transport before Hand Python, then build ROS messages,
 driver and GUI together. Existing checkouts use the [update guide](update.md).
 
 ```bash
@@ -67,7 +67,7 @@ python -m pip install -e './linkerbot-transport[all]' -e ./linkerbot-hand
 mkdir -p "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 cd "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 git clone --branch main --depth 1 \
-  https://github.com/linker-bot/linkerbot-hand-ros-sdk.git linkerbot-hand-ros
+  https://github.com/linker-bot/linkerbot-hand-ros2-sdk.git linkerbot-hand-ros
 ```
 
 The local directory `linkerbot-hand` contains the `linkerbot-hand-python-sdk` repository;
@@ -145,12 +145,10 @@ In another terminal, load the same environment and read:
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-Expect `active`, `identity.verified=true` and angle `meta.valid=true`, `stale=false`.
-`joint_names` defines vector order; raw, percent and physical radians have separate validity masks.
+Expect `active`, `verified device identity` and a nonzero angle meta.sequence. Check acquisition freshness and generation. Array order comes from client.joint_names; see [message migration](messages.md).
 
 ## 6. Finish or continue
 

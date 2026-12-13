@@ -37,6 +37,7 @@ def command_status_to_message(
     driver_received_at: float,
     monotonic_now: float,
     ros_now_ns: int,
+    include_history: bool = False,
 ) -> HandCommandStatus:
     """Snapshot one handle without waiting for a later command stage."""
 
@@ -79,7 +80,9 @@ def command_status_to_message(
                 sent_frames=transition.sent_frames,
             )
             for transition in history
-        ],
+        ]
+        if include_history
+        else [],
     )
 
 

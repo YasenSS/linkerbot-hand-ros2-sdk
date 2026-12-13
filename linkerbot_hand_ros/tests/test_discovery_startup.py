@@ -15,10 +15,11 @@ from linkerbot_hand import (
     DeviceInfo,
     HandSide,
     SampleMeta,
+    SampleTimestamp,
     TransportKind,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.discovery import (
     AmbiguousHandError,
     DiscoveryAddress,
@@ -256,8 +257,7 @@ def _candidate(
         product_code=None,
         sensor_variant=None,
         side=caps.side,
-        raw_identity=None,
-        meta=SampleMeta.unavailable(),
+        meta=SampleMeta(1, SampleTimestamp(0, 0)),
         reported_side=side,
     )
     discovered = DiscoveryChannel(
@@ -294,7 +294,6 @@ def _candidate(
             (provider, channel),
         ),
         reported_side=side,
-        capabilities=caps,
         device_info=info,
     )
 
@@ -310,7 +309,6 @@ def _partial(candidate):
         candidate,
         status=DiscoveryStatus.PARTIAL,
         identity=replace(candidate.identity, side=None),
-        capabilities=None,
         device_info=None,
         problems=(DiscoveryProblem("missing_side", "side unavailable"),),
     )
@@ -782,7 +780,7 @@ def test_candidate_factory_real_sdk_runtime_identity_and_dds_state(
             assert result == TransitionCallbackReturn.FAILURE
             assert not driver._active
             assert not driver._device.get_health().connected
-            assert not driver._device.get_snapshot().angles.meta.valid
+            assert driver._device.get_snapshot().angles is None
             assert all(message[0] == "identity" for message in peer.sent)
             assert driver.trigger_activate() == TransitionCallbackReturn.FAILURE
         else:
@@ -792,7 +790,7 @@ def test_candidate_factory_real_sdk_runtime_identity_and_dds_state(
                 executor.spin_once(timeout_sec=0.01)
             assert received
             assert list(received[-1].raw) == [11] * 6
-            assert driver._device.get_capabilities().identity.verified
+            assert driver._device._get_profile().identity.verified
     finally:
         if driver._active:
             driver.trigger_deactivate()

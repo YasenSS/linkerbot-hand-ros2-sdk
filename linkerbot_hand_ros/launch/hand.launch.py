@@ -3,6 +3,8 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from linkerbot_hand_ros.discovery_launch import build_hand_launch, check_hand_mode
 
 _ARGUMENTS = (
+    ("publish_joint_states", "false", bool),
+    ("publish_command_history", "false", bool),
     ("model", "l6", str),
     ("side", "left", str),
     ("protocol", "", str),
@@ -26,6 +28,7 @@ _ARGUMENTS = (
     ("recovery_retry_delay_s", "0.2", float),
     ("publish_rate_hz", "100.0", float),
     ("diagnostic_rate_hz", "1.0", float),
+    ("diagnostics_verbose", "false", bool),
     ("angles_hz", "100.0", float),
     ("angle_feedback", "adaptive", str),
     ("speeds_hz", "0.0", float),
@@ -42,6 +45,9 @@ _ARGUMENTS = (
     ("force_ys_hz", "0.0", float),
     ("force_zs_hz", "0.0", float),
     ("force_t_hz", "0.0", float),
+    ("force_x_hz", "0.0", float),
+    ("force_y_hz", "0.0", float),
+    ("force_z_hz", "0.0", float),
     ("temperature_hz", "0.0", float),
     ("current_hz", "0.0", float),
     ("faults_hz", "0.0", float),
@@ -62,6 +68,9 @@ def generate_launch_description() -> LaunchDescription:
         )
     )
     discovery_arguments = [
+        DeclareLaunchArgument(
+            "log_level", default_value="info", description="ROS node log level"
+        ),
         DeclareLaunchArgument("discover", default_value="false"),
         DeclareLaunchArgument(
             "channels",

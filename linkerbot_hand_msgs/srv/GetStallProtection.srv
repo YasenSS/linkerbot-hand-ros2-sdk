@@ -1,6 +1,12 @@
 float64 timeout_s
 ---
 bool success
-HandStallProtectionState state
+std_msgs/Header header
+float64[] detection_times
+string detection_times_unit
+float64[] thresholds
+string thresholds_unit
+float64[] hold_currents
+string hold_currents_unit
 string error_code
 string message

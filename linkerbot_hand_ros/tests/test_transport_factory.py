@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 
 import pytest
-from linkerbot_hand import HandDevice, ValidationError, get_declared_capabilities
+from linkerbot_hand import HandDevice, ValidationError
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand_ros.driver_config import read_driver_configuration
 from linkerbot_hand_ros.transport_config import (
     PythonCANConfiguration,
@@ -95,6 +96,9 @@ def _driver_parameters(**overrides):
                 "ys",
                 "zs",
                 "t",
+                "x",
+                "y",
+                "z",
             )
         },
         "temperature_hz": 0.0,
@@ -326,7 +330,7 @@ def test_hand_device_construction_performs_zero_transport_io():
     )
 
     assert isinstance(hand, HandDevice)
-    assert hand.get_capabilities().model == "L6"
+    assert hand._get_profile().model == "L6"
     assert hand.get_health().connected is False
     assert hand.get_snapshot().connection_generation == 0
     assert no_io_transport.io_calls == 0

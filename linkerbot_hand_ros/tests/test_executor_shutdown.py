@@ -281,7 +281,9 @@ if MODE == "multi":
         )
     )
 
-count = 4 if MODE == "single" else 9
+count = entry.CALLBACK_GROUPS_PER_HAND
+if MODE == "multi":
+    count = multi_device.CONTAINER_CALLBACK_GROUPS + 2 * count
 release, called = threading.Event(), threading.Event()
 tasks = []
 timers = []

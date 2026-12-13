@@ -14,8 +14,6 @@ from linkerbot_hand_msgs.msg import HandCommandStatus
 class StateEvent:
     channel: str
     observed_at: float
-    sequence: int
-    generation: int
     valid: bool
     stale: bool
 
@@ -77,6 +75,10 @@ class BenchmarkMeasurements:
     start_diagnostic: DiagnosticObservation | None
     measurement_end_diagnostic: DiagnosticObservation | None
     end_diagnostic: DiagnosticObservation | None
+    diagnostics: tuple[DiagnosticObservation, ...] = ()
+    diagnostic_period_s: float = 1.0
+    requested_duration_s: float | None = None
+    interruption_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +109,8 @@ class BenchmarkResult:
     failed_commands: int
     superseded_commands: int
     reasons: tuple[str, ...]
+    bus_error_delta: int | None = None
+    interrupted: bool = False
 
 
 def evaluate_measurements(
@@ -114,11 +118,21 @@ def evaluate_measurements(
     *,
     minimum_ratio: float = 0.9,
 ) -> BenchmarkResult:
-    """Evaluate one candidate using device sequences and protocol stages."""
+    """Evaluate independent SDK acquisition counters and ROS receptions."""
 
     duration = measurements.ended_at - measurements.started_at
     if duration <= 0:
         raise ValueError("benchmark duration must be positive")
+    requested_duration = measurements.requested_duration_s
+    if requested_duration is not None and (
+        not math.isfinite(requested_duration) or requested_duration <= 0
+    ):
+        raise ValueError("requested_duration_s must be positive and finite")
+    if (
+        not math.isfinite(measurements.diagnostic_period_s)
+        or measurements.diagnostic_period_s <= 0
+    ):
+        raise ValueError("diagnostic_period_s must be positive and finite")
     if not 0 < minimum_ratio <= 1:
         raise ValueError("minimum_ratio must be within (0, 1]")
     if type(measurements.client_id) is not int or measurements.client_id <= 0:
@@ -185,42 +199,51 @@ def evaluate_measurements(
         )
         for record in dispatched
     )
-    angle_cache_hz, angle_publish_hz, angle_generation_changed = _state_rates(
-        measurements.state_events,
-        "angles",
+    angle_publish_hz = _state_rate(measurements, "angles")
+    tactile_publish_hz = _state_rate(measurements, "tactile")
+    resultant_publish_hz = _state_rate(measurements, "normal_force_resultant")
+    angle_cache_hz = _diagnostic_counter_rate(
+        measurements,
+        "channel_angles_sequence",
     )
-    tactile_cache_hz, tactile_publish_hz, tactile_generation_changed = _state_rates(
-        measurements.state_events,
-        "tactile",
+    tactile_cache_hz = (
+        _diagnostic_counter_rate(
+            measurements,
+            "channel_force_sequence",
+        )
+        if measurements.requested_tactile_hz > 0
+        else None
     )
-    resultant_cache_hz, resultant_publish_hz, resultant_generation_changed = (
-        _state_rates(measurements.state_events, "normal_force_resultant")
-    )
+    resultant_cache_hz = _force_field_cache_rate(measurements, "fns")
     angle_read_hz = _diagnostic_counter_rate(
-        measurements.start_diagnostic,
-        measurements.measurement_end_diagnostic,
+        measurements,
         "channel_angles_completed_reads",
     )
     angle_command_feedback_hz = _diagnostic_counter_rate(
-        measurements.start_diagnostic,
-        measurements.measurement_end_diagnostic,
+        measurements,
         "channel_angles_command_feedback_samples",
     )
     angle_feedback_hz = _diagnostic_counter_rate(
-        measurements.start_diagnostic,
-        measurements.measurement_end_diagnostic,
+        measurements,
         "channel_angles_feedback_samples",
     )
     tactile_read_hz = (
         _diagnostic_counter_rate(
-            measurements.start_diagnostic,
-            measurements.measurement_end_diagnostic,
+            measurements,
             "channel_force_completed_reads",
         )
         if measurements.requested_tactile_hz > 0
         else None
     )
     reasons: list[str] = []
+    interrupted = measurements.interruption_reason is not None
+    if measurements.interruption_reason is not None:
+        reasons.append(measurements.interruption_reason)
+    if requested_duration is not None and duration + 1e-9 < requested_duration:
+        interrupted = True
+        reasons.append(
+            f"测量窗口未完成: 实际 {duration:.6f} 秒，要求 {requested_duration:g} 秒"
+        )
     minimum_angle = measurements.requested_angle_hz * minimum_ratio
     if publish_hz < minimum_angle:
         reasons.append(f"命令发布频率 {publish_hz:.2f} Hz 低于 {minimum_angle:.2f} Hz")
@@ -292,12 +315,6 @@ def evaluate_measurements(
             tactile_publish_hz,
             minimum_tactile,
         )
-    if (
-        angle_generation_changed
-        or tactile_generation_changed
-        or resultant_generation_changed
-    ):
-        reasons.append("测试期间连接代次发生变化")
     if failed:
         reasons.append(f"存在 {failed} 个 FAILED 命令")
     for label, invalid in (
@@ -308,7 +325,7 @@ def evaluate_measurements(
     ):
         if invalid:
             reasons.append(f"{label}延迟存在 {invalid} 个缺失或倒序样本")
-    _append_health_failures(measurements, reasons)
+    connection_failed = _append_health_failures(measurements, reasons)
     return BenchmarkResult(
         requested_angle_hz=measurements.requested_angle_hz,
         requested_tactile_hz=measurements.requested_tactile_hz,
@@ -336,6 +353,17 @@ def evaluate_measurements(
         failed_commands=failed,
         superseded_commands=superseded,
         reasons=tuple(reasons),
+        interrupted=interrupted or connection_failed,
+        bus_error_delta=(
+            _counter_delta(
+                measurements.start_diagnostic,
+                measurements.end_diagnostic,
+                "transport_bus_errors",
+            )
+            if measurements.start_diagnostic is not None
+            and measurements.end_diagnostic is not None
+            else None
+        ),
     )
 
 
@@ -388,36 +416,101 @@ def _earliest(first: float | None, second: float | None) -> float | None:
     return min(first, second)
 
 
-def _state_rates(
-    events: tuple[StateEvent, ...],
-    channel: str,
-) -> tuple[float | None, float | None, bool]:
-    channel_events = tuple(event for event in events if event.channel == channel)
-    generations = {event.generation for event in channel_events}
-    if len(generations) > 1:
-        return None, None, True
-    valid = tuple(event for event in channel_events if event.valid and not event.stale)
-    if len(valid) < 2:
-        return None, None, False
-    elapsed = valid[-1].observed_at - valid[0].observed_at
-    sequence_delta = valid[-1].sequence - valid[0].sequence
-    if elapsed <= 0 or sequence_delta < 0:
-        return None, None, False
-    return sequence_delta / elapsed, (len(valid) - 1) / elapsed, False
+def _state_rate(measurements: BenchmarkMeasurements, channel: str) -> float | None:
+    valid = tuple(
+        event
+        for event in measurements.state_events
+        if event.channel == channel
+        and event.valid
+        and not event.stale
+        and measurements.started_at <= event.observed_at < measurements.ended_at
+    )
+    if not valid:
+        return None
+    return len(valid) / (measurements.ended_at - measurements.started_at)
+
+
+def _force_field_cache_rate(
+    measurements: BenchmarkMeasurements, name: str
+) -> float | None:
+    start, end = measurements.start_diagnostic, measurements.measurement_end_diagnostic
+    if start is None or end is None:
+        return None
+    channel = start.values.get(f"force_{name}_query_channel")
+    if (
+        not channel
+        or channel == "none"
+        or channel != end.values.get(f"force_{name}_query_channel")
+    ):
+        return None
+    return _diagnostic_counter_rate(measurements, f"channel_{channel}_sequence")
+
+
+def _diagnostic_window(
+    measurements: BenchmarkMeasurements,
+    end: DiagnosticObservation | None,
+) -> tuple[DiagnosticObservation, ...]:
+    start = measurements.start_diagnostic
+    if start is None or end is None:
+        return ()
+    return tuple(
+        sorted(
+            (
+                start,
+                end,
+                *(
+                    observation
+                    for observation in (
+                        measurements.measurement_end_diagnostic,
+                        *measurements.diagnostics,
+                    )
+                    if observation is not None
+                    and start.observed_at <= observation.observed_at <= end.observed_at
+                ),
+            ),
+            key=lambda observation: observation.observed_at,
+        )
+    )
+
+
+def _diagnostic_coverage_error(measurements: BenchmarkMeasurements) -> str | None:
+    start = measurements.start_diagnostic
+    end = measurements.measurement_end_diagnostic
+    if start is None or end is None:
+        return "缺少覆盖测量窗口的 health diagnostics"
+    period = measurements.diagnostic_period_s
+    boundary_slack = period * 1.5 + 0.05
+    if not 0 <= measurements.started_at - start.observed_at <= boundary_slack:
+        return "起始 health diagnostics 未覆盖本轮测量窗口"
+    if not 0 <= measurements.ended_at - end.observed_at <= boundary_slack:
+        return "结束 health diagnostics 已过期，未覆盖本轮测量窗口"
+    observations = _diagnostic_window(measurements, end)
+    if end.observed_at <= start.observed_at:
+        return "测量窗口内缺少新的 health diagnostics"
+    if any(
+        later.observed_at - earlier.observed_at > 2 * period + 0.05
+        for earlier, later in pairwise(observations)
+    ):
+        return "测量窗口内 health diagnostics 长时间中断"
+    return None
 
 
 def _diagnostic_counter_rate(
-    start: DiagnosticObservation | None,
-    end: DiagnosticObservation | None,
+    measurements: BenchmarkMeasurements,
     key: str,
 ) -> float | None:
-    if start is None or end is None:
+    if _diagnostic_coverage_error(measurements) is not None:
         return None
-    elapsed = end.observed_at - start.observed_at
-    delta = _counter_delta(start, end, key)
-    if elapsed <= 0 or delta is None:
+    observations = _diagnostic_window(
+        measurements, measurements.measurement_end_diagnostic
+    )
+    if len(observations) < 2:
         return None
-    return delta / elapsed
+    elapsed = observations[-1].observed_at - observations[0].observed_at
+    deltas = [_counter_delta(start, end, key) for start, end in pairwise(observations)]
+    if elapsed <= 0 or any(delta is None for delta in deltas):
+        return None
+    return sum(delta for delta in deltas if delta is not None) / elapsed
 
 
 def _append_rate_failure(
@@ -432,22 +525,67 @@ def _append_rate_failure(
     reasons.append(f"{label} {actual} 低于 {minimum:.2f} Hz")
 
 
+def _connection_failure_reason(
+    observation: DiagnosticObservation,
+    generation: str | None,
+) -> str | None:
+    values = observation.values
+    if values.get("connected", "").lower() != "true":
+        return "测试期间设备连接断开或状态未知"
+    state = values.get("connection_state")
+    if state is not None and state.lower() != "connected":
+        return f"测试期间设备连接状态为 {state}"
+    if generation is None or values.get("connection_generation") is None:
+        return "诊断中缺少 connection_generation，本轮无法验证"
+    if values["connection_generation"] != generation:
+        return "测试期间 health 连接代次发生变化"
+    return None
+
+
 def _append_health_failures(
     measurements: BenchmarkMeasurements,
     reasons: list[str],
-) -> None:
+) -> bool:
+    coverage_error = _diagnostic_coverage_error(measurements)
+    if coverage_error is not None:
+        reasons.append(coverage_error)
     start = measurements.start_diagnostic
     measurement_end = measurements.measurement_end_diagnostic
     end = measurements.end_diagnostic
     if start is None or measurement_end is None or end is None:
         reasons.append("缺少测试起止 health diagnostics")
-        return
-    generations = {
-        observation.values.get("connection_generation")
-        for observation in (start, measurement_end, end)
-    }
-    if len(generations) > 1:
-        reasons.append("测试期间 health 连接代次发生变化")
+        return True
+    observations = _diagnostic_window(measurements, end)
+    connection_failures = tuple(
+        dict.fromkeys(
+            reason
+            for observation in observations
+            if (
+                reason := _connection_failure_reason(
+                    observation, start.values.get("connection_generation")
+                )
+            )
+            is not None
+        )
+    )
+    reasons.extend(reason for reason in connection_failures if reason not in reasons)
+    counter_keys = [
+        "channel_angles_sequence",
+        "channel_angles_completed_reads",
+        "channel_angles_command_feedback_samples",
+        "channel_angles_feedback_samples",
+    ]
+    if measurements.requested_tactile_hz > 0:
+        counter_keys.extend(("channel_force_sequence", "channel_force_completed_reads"))
+    resultant_channel = measurement_end.values.get("force_fns_query_channel")
+    if resultant_channel and resultant_channel != "none":
+        counter_keys.append(f"channel_{resultant_channel}_sequence")
+    for key in dict.fromkeys(counter_keys):
+        if any(
+            _counter_delta(earlier, later, key) is None
+            for earlier, later in pairwise(observations)
+        ):
+            reasons.append(f"诊断中缺少、重置或跨连接 {key}，本轮无法验证")
     feedback_policy = measurement_end.values.get("channel_angles_feedback_policy")
     if feedback_policy != measurements.angle_feedback_policy:
         reasons.append(
@@ -467,7 +605,6 @@ def _append_health_failures(
     for key, label in (
         ("transport_dropped_frames", "transport 丢帧"),
         ("transport_route_misses", "transport 路由丢失"),
-        ("transport_bus_errors", "CAN 总线错误"),
         ("channel_angles_timeouts", "角度事务超时"),
     ):
         delta = _counter_delta(start, end, key)
@@ -475,12 +612,20 @@ def _append_health_failures(
             reasons.append(f"诊断中缺少或重置 {key}")
         elif delta:
             reasons.append(f"{label}增加 {delta}")
+    bus_start = start.integer("transport_bus_errors")
+    bus_end = end.integer("transport_bus_errors")
+    if bus_start is not None and bus_end is not None:
+        if bus_end < bus_start:
+            reasons.append("测试期间 CAN 总线错误计数重置，本项无法验证")
+        elif bus_end > bus_start:
+            reasons.append(f"CAN 总线错误增加 {bus_end - bus_start}")
     if measurements.requested_tactile_hz > 0:
         delta = _counter_delta(start, end, "channel_force_timeouts")
         if delta is None:
             reasons.append("诊断中缺少或重置 channel_force_timeouts")
         elif delta:
             reasons.append(f"触觉事务超时增加 {delta}")
+    return bool(connection_failures)
 
 
 def _counter_delta(
@@ -488,9 +633,17 @@ def _counter_delta(
     end: DiagnosticObservation,
     key: str,
 ) -> int | None:
+    generation = start.integer("connection_generation")
+    if generation is None or generation != end.integer("connection_generation"):
+        return None
     start_value = start.integer(key)
     end_value = end.integer(key)
-    if start_value is None or end_value is None or end_value < start_value:
+    if (
+        start_value is None
+        or end_value is None
+        or start_value < 0
+        or end_value < start_value
+    ):
         return None
     return end_value - start_value
 

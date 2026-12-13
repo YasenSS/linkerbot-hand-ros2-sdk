@@ -27,7 +27,7 @@ from rclpy.node import Node
 from rclpy.parameter import Parameter
 
 from linkerbot_hand_msgs.msg import HandJointCommand
-from linkerbot_hand_msgs.srv import GetDeviceInfo
+from linkerbot_hand_msgs.srv import GetDeviceInfo, SetRawValues
 
 _DEADLINE_S = 5.0
 # _worker_timeout() adds 10%, so this stays under the 2.0 s shutdown_timeout_s.
@@ -264,6 +264,35 @@ def test_diagnostics_keep_publishing_while_a_management_read_blocks(two_hand_rig
         )
     finally:
         left_runtime.device_info_gate.set()
+
+
+def test_configuration_submission_does_not_wait_for_a_slow_read(two_hand_rig):
+    runtime = two_hand_rig.builders["left"].latest_runtime
+    runtime.device_info_gate = threading.Event()
+    reader = two_hand_rig.client.create_client(
+        GetDeviceInfo, "/left/linkerbot_hand/get_device_info"
+    )
+    setter = two_hand_rig.client.create_client(
+        SetRawValues, "/left/linkerbot_hand/set_position_kp"
+    )
+    assert reader.wait_for_service(_DEADLINE_S)
+    assert setter.wait_for_service(_DEADLINE_S)
+    requested_at = time.monotonic()
+    read = reader.call_async(GetDeviceInfo.Request(timeout_s=_SERVICE_TIMEOUT_S))
+    try:
+        assert runtime.device_info_entered.wait(_DEADLINE_S)
+        write = setter.call_async(SetRawValues.Request(raw=[50.0] * 6))
+        _assert_progress_during_read(
+            read,
+            runtime,
+            write.done,
+            label="same-hand configuration submission",
+            requested_at=requested_at,
+        )
+        assert write.result().accepted
+        assert len(runtime.submissions) == 1
+    finally:
+        runtime.device_info_gate.set()
 
 
 def test_pre_read_health_change_does_not_prove_concurrency(two_hand_rig, monkeypatch):

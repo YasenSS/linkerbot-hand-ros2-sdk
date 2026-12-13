@@ -12,8 +12,8 @@
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>
   <exec_depend>ros2launch</exec_depend>
-  <exec_depend version_gte="2.0.0" version_lt="3.0.0">linkerbot_hand_msgs</exec_depend>
-  <exec_depend version_gte="2.0.0" version_lt="3.0.0">linkerbot_hand_ros</exec_depend>
+  <exec_depend version_gte="3.0.0" version_lt="4.0.0">linkerbot_hand_msgs</exec_depend>
+  <exec_depend version_gte="3.0.0" version_lt="4.0.0">linkerbot_hand_ros</exec_depend>
   <exec_depend>python3-aiohttp</exec_depend>
   <exec_depend>python3-yaml</exec_depend>
   <test_depend>python3-pytest</test_depend>

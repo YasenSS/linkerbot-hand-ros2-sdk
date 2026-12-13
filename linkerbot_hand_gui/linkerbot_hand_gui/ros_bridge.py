@@ -27,11 +27,9 @@ from linkerbot_hand_msgs.msg import (
     HandDeviceInfo,
     HandForceField,
     HandJointState,
-    HandTactileSensorState,
-    HandTactileState,
-    HandTelemetry,
+    HandStateTelemetry,
 )
-from linkerbot_hand_msgs.srv import ConfigureCAN, SubmitCommand
+from linkerbot_hand_msgs.srv import ConfigureCAN, GetDeviceInfo, SubmitCommand
 
 from .wire import to_wire
 
@@ -48,8 +46,14 @@ _FORCE_FIELDS = (
     "ys",
     "zs",
     "t",
+    "x",
+    "y",
+    "z",
 )
-_VECTOR_RATES = tuple(f"force_{name}_hz" for name in ("xyz", "xs", "ys", "zs", "t"))
+_VECTOR_RATES = tuple(
+    f"force_{name}_hz" for name in ("xyz", "xs", "ys", "zs", "t", "x", "y", "z")
+)
+_ECHO_PARAMETERS = ("angle_echo_test", "command_rate_hz")
 _PARAMETERS = (
     "transport_json",
     "protocol",
@@ -60,9 +64,10 @@ _PARAMETERS = (
 _STREAMS = (
     (HandDeviceInfo, "device_info", "device_info", METADATA_QOS),
     (HandJointState, "state/angles", "angles", STATE_QOS),
-    (HandTactileState, "state/tactile", "tactile", STATE_QOS),
-    (HandTactileSensorState, "state/tactile_sensors", "tactile_sensors", STATE_QOS),
-    (HandTelemetry, "state/force", "force", STATE_QOS),
+    *(
+        (HandStateTelemetry, f"state/{name}", name, STATE_QOS)
+        for name in ("measured_speeds", "currents", "temperatures")
+    ),
 )
 
 
@@ -83,17 +88,38 @@ def remember_rates(saved, current):
 class WebCommandClient(HandCommandClient):
     """Web-only polling control delegates to the existing ROS parameter service."""
 
+    def _update_description(self, message, message_info):
+        # DDS publication time is independent of ROS/simulation acquisition time.
+        # The driver publishes its new connection description before state.
+        if self._description is not None and (
+            message.connection_generation < self._description.connection_generation
+        ):
+            return
+        self.description_source_timestamp = message_info.get("source_timestamp", 0)
+        super()._update_description(message)
+
     def operate(self, action):
         return self.submit_operation(action)
 
     def set_polling(self, angles_enabled, force_enabled, **rates):
         return self.configure_polling(angles_enabled, force_enabled, **rates)
 
+    def set_angle_echo(self, enabled):
+        return self.configure_angle_echo(enabled)
+
 
 @dataclass
 class Binding:
     signature: str
     operation_clients: dict = field(default_factory=dict, init=False)
+    identity_client: object = field(default=None, init=False)
+    identity_future: object = field(default=None, init=False)
+    identity_generation: str | None = field(default=None, init=False)
+    identity_pending_generation: str | None = field(default=None, init=False)
+    identity_deadline: float = field(default=0.0, init=False)
+    state_generation: int | None = field(default=None, init=False)
+    state_source_floor: int | None = field(default=None, init=False)
+    sample_number: int = field(default=0, init=False)
     can_settings: object = field(default=None, init=False)
     operation_ids: dict = field(default_factory=dict, init=False)
     operation_cache: deque = field(default_factory=lambda: deque(maxlen=64), init=False)
@@ -122,22 +148,24 @@ class RosBridge(Node):
 
     def __init__(self, store: StateStore, **kwargs):
         super().__init__("linkerbot_hand_gui", **kwargs)
-        description = (
-            Path(get_package_share_directory("linkerbot_hand_msgs"))
-            / "msg/HandForceField.json"
-        )
-        try:
-            hashes = json.loads(description.read_text())["type_hashes"]
-        except FileNotFoundError:
-            hashes = ()
-        self.force_type_hash = next(
-            (
-                item["hash_string"]
-                for item in hashes
-                if item["type_name"] == "linkerbot_hand_msgs/msg/HandForceField"
-            ),
-            None,
-        )
+        share = Path(get_package_share_directory("linkerbot_hand_msgs"))
+        self.force_type_hashes = {}
+        for kind in (HandForceField,):
+            name = kind.__name__
+            try:
+                hashes = json.loads((share / f"msg/{name}.json").read_text())[
+                    "type_hashes"
+                ]
+            except FileNotFoundError:
+                continue
+            self.force_type_hashes[name] = next(
+                (
+                    item["hash_string"]
+                    for item in hashes
+                    if item["type_name"] == f"linkerbot_hand_msgs/msg/{name}"
+                ),
+                None,
+            )
         self.store = store
         self.bindings: dict[str, Binding] = {}
         self.diagnostic_subscription = self.create_subscription(
@@ -150,27 +178,38 @@ class RosBridge(Node):
     def _diagnostics(self, message):
         with self.store.lock:
             for status in message.status:
-                root = status.name.removesuffix(": hand_driver")
+                if status.name.endswith(": hand_driver"):
+                    root = status.name.removesuffix(": hand_driver")
+                    attribute = "diagnostics"
+                elif status.name.endswith(": faults"):
+                    root = status.name.removesuffix(": faults")
+                    attribute = "faults"
+                else:
+                    continue
                 if root in self.bindings and root in self.store.devices:
-                    self.store.devices[root].diagnostics = {
-                        "source": "ros2",
-                        "level": int.from_bytes(status.level, "little")
-                        if isinstance(status.level, bytes)
-                        else int(status.level),
-                        "message": status.message,
-                        "values": {item.key: item.value for item in status.values},
-                        "received_at": self.store.clock(),
-                    }
+                    setattr(
+                        self.store.devices[root],
+                        attribute,
+                        {
+                            "source": "ros2",
+                            "level": int.from_bytes(status.level, "little")
+                            if isinstance(status.level, bytes)
+                            else int(status.level),
+                            "message": status.message,
+                            "values": {item.key: item.value for item in status.values},
+                            "received_at": self.store.clock(),
+                        },
+                    )
 
     def refresh_graph(self):
         available = {}
         graph = dict(self.get_topic_names_and_types())
         for topic, kinds in graph.items():
-            if not topic.endswith("/capabilities") or (
-                "linkerbot_hand_msgs/msg/HandCapabilities" not in kinds
+            if not topic.endswith("/_internal/description") or (
+                "linkerbot_hand_msgs/msg/HandDeviceDescription" not in kinds
             ):
                 continue
-            root = topic.removesuffix("/capabilities")
+            root = topic.removesuffix("/_internal/description")
             endpoints = self.get_publishers_info_by_topic(topic)
             # An ambiguous node path cannot be a command destination.
             if len(endpoints) != 1:
@@ -185,7 +224,9 @@ class RosBridge(Node):
                 with self.store.lock:
                     device = self.store.devices[root]
                     if device.present:
-                        self.store.invalidate(device)
+                        # Keep identity while this publisher is briefly absent.
+                        # A different publisher GID removes the whole binding.
+                        self.store.invalidate(device, preserve_identity=True)
                     device.present = False
                 binding.absent_at = binding.absent_at or time.monotonic()
                 if time.monotonic() - binding.absent_at >= 2.0:
@@ -197,6 +238,7 @@ class RosBridge(Node):
                 with self.store.lock:
                     self.store.devices[root].present = True
                 self._read_parameters(root, binding)
+                self._refresh_identity(root, binding)
         for root, signature in sorted(available.items()):
             if root not in self.bindings and len(self.bindings) < MAX_DEVICES:
                 self._add(root, signature)
@@ -204,6 +246,9 @@ class RosBridge(Node):
                 self._refresh_force_streams(root, self.bindings[root], graph)
 
     def _refresh_force_streams(self, root, binding, graph):
+        with self.store.lock:
+            description = self.store.devices[root].description or {}
+            current_schema = bool(description.get("joints"))
         incompatible = set()
         for name in _FORCE_FIELDS:
             stream = f"force_{name}"
@@ -211,13 +256,23 @@ class RosBridge(Node):
             endpoints = (
                 self.get_publishers_info_by_topic(topic) if topic in graph else []
             )
-            compatible = bool(endpoints and self.force_type_hash) and all(
-                str(getattr(endpoint, "topic_type_hash", None)) == self.force_type_hash
+            kind = HandForceField
+            type_name = kind.__name__
+            local_hash = self.force_type_hashes.get(type_name)
+            compatible = bool(endpoints) and all(
+                endpoint.topic_type == f"linkerbot_hand_msgs/msg/{type_name}"
+                and f"{endpoint.node_namespace.rstrip('/')}/{endpoint.node_name}"
+                == root
+                and (
+                    bool(local_hash) and str(endpoint.topic_type_hash) == local_hash
+                    if hasattr(endpoint, "topic_type_hash")
+                    else current_schema
+                )
                 for endpoint in endpoints
             )
             if compatible and stream not in binding.force_subscriptions:
                 binding.force_subscriptions[stream] = self.create_subscription(
-                    HandForceField,
+                    kind,
                     topic,
                     self._receiver(root, binding, stream),
                     STATE_QOS,
@@ -228,39 +283,138 @@ class RosBridge(Node):
                 incompatible.add(stream)
         if incompatible and incompatible != binding.incompatible_force_topics:
             self.get_logger().warning(
-                f"{root}: unverified HandForceField type on {', '.join(sorted(incompatible))}. "
-                "Using compatible tactile streams. Source the same linkerbot_hand_msgs "
+                f"{root}: unverified tactile message type on {', '.join(sorted(incompatible))}. "
+                "Source the same linkerbot_hand_msgs "
                 "workspace for driver and GUI to use independent force fields."
             )
         binding.incompatible_force_topics = incompatible
 
     def _receiver(self, root, binding, stream):
-        def receive(message):
+        def receive(message, message_info):
             if self.bindings.get(root) is binding:
                 observed_at = self.store.clock()
                 received_ros = self.get_clock().now().nanoseconds * 1e-9
                 payload = to_wire(message)
-                meta = payload.get("meta", {})
-                stamp = meta.get("collected_at", {})
+                if stream == "device_info" and "meta" not in payload:
+                    # Same topic remains useful with drivers which omit the service.
+                    # After a reconnect only the generation-guarded service can refresh it.
+                    if binding.identity_generation is None:
+                        self.store.static_identity(root, payload, initial_only=True)
+                    return
+                if "header" in payload:
+                    # A queued sample from the previous connection must never be
+                    # relabelled with the latest description generation. Equal or
+                    # unavailable publication timestamps are ambiguous: discard.
+                    if (
+                        binding.state_source_floor is None
+                        or message_info.get("source_timestamp", 0)
+                        <= binding.state_source_floor
+                    ):
+                        return
+                    with self.store.lock:
+                        description = self.store.devices[root].description
+                        if description is None:
+                            return
+                        generation = description["connection_generation"]
+                    binding.sample_number += 1
+                    payload["meta"] = {
+                        "collected_at": payload["header"]["stamp"],
+                        "connection_generation": generation,
+                        "sequence": str(binding.sample_number),
+                    }
+                stamp = payload.get("meta", {}).get("collected_at", {})
                 collected = stamp.get("sec", 0) + stamp.get("nanosec", 0) * 1e-9
                 # ROS stamps stay in the ROS clock domain. Local transfer
                 # uses monotonic time; never subtract a monotonic stamp
                 # from ROS time. Assumes publisher and gateway share ROS time.
-                if collected > 0 and meta.get("valid"):
-                    elapsed = received_ros - collected
-                    if elapsed >= 0:
-                        meta["age_s"] = max(meta.get("age_s") or 0, elapsed)
-                self.store._update_owned(root, stream, payload, observed_at=observed_at)
+                elapsed = received_ros - collected
+                initial_age = elapsed if elapsed >= 0 else math.inf
+                self.store._update_owned(
+                    root,
+                    stream,
+                    payload,
+                    observed_at=observed_at,
+                    initial_age_s=initial_age,
+                )
 
         return receive
 
+    def _refresh_identity(self, root, binding):
+        with self.store.lock:
+            description = self.store.devices[root].description
+            if description is None:
+                return
+            generation = description["connection_generation"]
+        if binding.identity_future is not None:
+            if (
+                binding.identity_pending_generation == generation
+                and time.monotonic() < binding.identity_deadline
+            ):
+                return
+            _cancel_identity_request(binding)
+        if (
+            binding.identity_generation == generation
+            or not binding.identity_client.service_is_ready()
+        ):
+            return
+        request = GetDeviceInfo.Request(timeout_s=0.75)
+        future = binding.identity_client.call_async(request)
+        binding.identity_pending_generation = generation
+        binding.identity_deadline = time.monotonic() + 1.0
+        binding.identity_future = future
+
+        def received(done):
+            if (
+                self.bindings.get(root) is not binding
+                or binding.identity_future is not done
+            ):
+                return
+            if time.monotonic() >= binding.identity_deadline:
+                _cancel_identity_request(binding)
+                return
+            binding.identity_future = None
+            binding.identity_pending_generation = None
+            binding.identity_deadline = 0.0
+            if (
+                done.cancelled()
+                or done.exception() is not None
+                or not done.result().success
+            ):
+                return
+            with self.store.lock:
+                description = self.store.devices[root].description
+                if (
+                    description is None
+                    or description["connection_generation"] != generation
+                ):
+                    return
+                self.store.static_identity(
+                    root, to_wire(done.result().info), generation=generation
+                )
+                binding.identity_generation = generation
+
+        future.add_done_callback(received)
+
     def _add(self, root, signature):
-        def capabilities(message):
+        def description(message):
             if self.bindings.get(root) is binding:
-                self.store.capabilities(root, to_wire(message))
+                generation = message.connection_generation
+                if (
+                    binding.state_generation is not None
+                    and generation < binding.state_generation
+                ):
+                    return
+                if (
+                    binding.state_generation != generation
+                    or binding.state_source_floor is None
+                ):
+                    binding.state_generation = generation
+                    stamp = client.description_source_timestamp
+                    binding.state_source_floor = stamp if stamp > 0 else None
+                self.store.description(root, _web_description(message))
                 for action in ("enable", "disable"):
                     if (
-                        getattr(message.operations, action, False)
+                        getattr(message, action, False)
                         and action not in binding.operation_clients
                     ):
                         binding.operation_clients[action] = self.create_client(
@@ -276,7 +430,7 @@ class RosBridge(Node):
             root,
             status_capacity=64,
             command_semantics=("angles",),
-            on_capabilities=capabilities,
+            on_description=description,
             on_status_batch=statuses,
         )
         binding = Binding(signature, client)
@@ -301,6 +455,9 @@ class RosBridge(Node):
         client.configure_polling = lambda angles, force, **rates: self._set_polling(
             root, binding, angles, force, **rates
         )
+        client.configure_angle_echo = lambda enabled: self._set_angle_echo(
+            binding, enabled
+        )
         try:
             self.store.add(root, client)
         except Exception:
@@ -308,6 +465,9 @@ class RosBridge(Node):
             raise
         self.bindings[root] = binding
         try:
+            binding.identity_client = self.create_client(
+                GetDeviceInfo, f"{root}/get_device_info"
+            )
             binding.can_settings = self.create_client(
                 ConfigureCAN, f"{root}/can_configuration"
             )
@@ -419,7 +579,14 @@ class RosBridge(Node):
         binding.requested_at = now
         names = [
             k
-            for k in (*_PARAMETERS, "discovered_backend", "discovered_channel")
+            for k in (
+                *_PARAMETERS,
+                *_ECHO_PARAMETERS,
+                "discovered_backend",
+                "discovered_channel",
+            )
+            if k not in _ECHO_PARAMETERS
+            or (binding.declared_parameters and k in binding.declared_parameters)
             if k not in (*_VECTOR_RATES, "discovered_backend", "discovered_channel")
             or (binding.declared_parameters and k in binding.declared_parameters)
         ]
@@ -447,6 +614,8 @@ class RosBridge(Node):
                     values[name] = value.integer_value
                 elif value.type == 4:
                     values[name] = value.string_value
+                elif value.type == 1:
+                    values[name] = value.bool_value
             try:
                 transport = json.loads(values.pop("transport_json", "{}"))
                 if not isinstance(transport, dict):
@@ -491,6 +660,7 @@ class RosBridge(Node):
                 if configurable:
                     remember_rates(binding.resume_rates, values)
                 values.update(
+                    angle_echo_configurable="angle_echo_test" in values,
                     polling_configurable=configurable,
                     polling_uncertain=not configurable,
                     angles_resume_hz=binding.resume_rates.get("angles_hz", 50.0),
@@ -508,6 +678,27 @@ class RosBridge(Node):
                         self.store.devices[root].connection = values
 
         binding.pending.add_done_callback(complete)
+
+    def _set_angle_echo(self, binding, enabled):
+        if "angle_echo_test" not in (binding.declared_parameters or ()):
+            raise RuntimeError("当前驱动未提供角度收发测试，请更新驱动")
+        with binding.settings_lock:
+            binding.settings_revision += 1
+            binding.settings_busy = True
+        try:
+            request = SetParametersAtomically.Request(
+                parameters=[
+                    Parameter("angle_echo_test", value=enabled).to_parameter_msg()
+                ]
+            )
+            result = self._call_parameters(binding, binding.setter, request).result
+            if not result.successful:
+                raise RuntimeError(result.reason or "驱动拒绝收发测试设置")
+            return {"angle_echo_test": enabled}
+        finally:
+            with binding.settings_lock:
+                binding.settings_revision += 1
+                binding.settings_busy = False
 
     @staticmethod
     def _call_parameters(binding, client, request, timeout=2.0):
@@ -642,6 +833,9 @@ class RosBridge(Node):
                 self.destroy_client(binding.setter)
             for operation_client in binding.operation_clients.values():
                 self.destroy_client(operation_client)
+            _cancel_identity_request(binding)
+            if binding.identity_client is not None:
+                self.destroy_client(binding.identity_client)
             if binding.can_settings is not None:
                 self.destroy_client(binding.can_settings)
             binding.client.destroy()
@@ -693,3 +887,48 @@ class RosRuntime:
         self.node.close()
         self._closed = True
         self.node.store.runtime_state(state="stopped")
+
+
+def _cancel_identity_request(binding):
+    future = binding.identity_future
+    binding.identity_future = None
+    binding.identity_pending_generation = None
+    binding.identity_deadline = 0.0
+    if future is not None:
+        binding.identity_client.remove_pending_request(future)
+        future.cancel()
+
+
+def _web_description(message):
+    """GUI layout only; raw command tables and query internals stay server-side."""
+    value = to_wire(message)
+    return {
+        **{
+            key: value[key]
+            for key in (
+                "connection_generation",
+                "verified",
+                "model",
+                "side",
+                "protocol",
+                "transport",
+                "angle_command_feedback",
+                "sensors",
+                "tactile_state",
+            )
+        },
+        "actions": [action for action in ("enable", "disable") if value[action]],
+        "joints": [
+            {
+                "index": index,
+                "name": joint["name"],
+                "raw_angle_range": joint["raw_range"],
+                "percent_mapping": joint["percent"],
+            }
+            for index, joint in enumerate(value["joints"])
+        ],
+        "streams": [
+            {"semantic": stream["semantic"], "stale_after_s": stream["stale_after_s"]}
+            for stream in value["streams"]
+        ],
+    }

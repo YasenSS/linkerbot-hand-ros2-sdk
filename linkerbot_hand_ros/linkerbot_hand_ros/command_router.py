@@ -142,7 +142,7 @@ def _protocol_values(
 ) -> tuple[int | float, ...]:
     """Recover exact integer protocol values from ROS ``float64`` arrays."""
 
-    command = device.get_capabilities().command(semantic)
+    command = device._get_profile().command(semantic)
     materialized = tuple(values)
     if command is None or len(materialized) != len(command.channels):
         return materialized

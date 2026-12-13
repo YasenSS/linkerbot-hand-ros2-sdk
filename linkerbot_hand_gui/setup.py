@@ -30,5 +30,5 @@ setup(
     description="ROS 2 Web console for Linkerbot hands",
     license="MIT",
     license_files=["LICENSE", "LICENSE-tactile-plot"],
-    url="https://github.com/linker-bot/linkerbot-hand-ros-sdk",
+    url="https://github.com/linker-bot/linkerbot-hand-ros2-sdk",
 )

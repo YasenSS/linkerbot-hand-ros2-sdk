@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable
 
 _MAX_WAIT_S = 0.05
+# Fresh cache revisions wake the worker immediately, independent of idle checks.
+_MIN_IDLE_PERIOD_S = 0.01
 
 
 class CacheChangeWorker:
@@ -106,9 +108,11 @@ class CacheChangeWorker:
                 rate_hz = self._rate_hz
                 rate_revision = self._rate_revision
                 if rate_revision != active_revision:
-                    next_refresh_at = time.monotonic() + 1.0 / rate_hz
+                    next_refresh_at = time.monotonic() + max(
+                        _MIN_IDLE_PERIOD_S, 1.0 / rate_hz
+                    )
                     active_revision = rate_revision
-            period_s = 1.0 / rate_hz
+            period_s = max(_MIN_IDLE_PERIOD_S, 1.0 / rate_hz)
             if next_refresh_at is None:  # pragma: no cover - initialized above
                 next_refresh_at = time.monotonic() + period_s
             remaining = next_refresh_at - time.monotonic()

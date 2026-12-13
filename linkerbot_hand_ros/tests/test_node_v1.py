@@ -5,20 +5,22 @@ from __future__ import annotations
 import threading
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import rclpy
 from builtin_interfaces.msg import Time
+from diagnostic_msgs.msg import DiagnosticStatus
 from fakes_v1 import DeviceBuilder
 from linkerbot_hand import (
-    AngleSample,
     CommandSemantic,
     DataOrigin,
     LifecycleError,
-    SampleMeta,
     TelemetrySemantic,
     UnsupportedFirmwareError,
 )
+from linkerbot_hand.api._readings import FaultSample, L6FaultStatus, SampleMeta
+from linkerbot_hand.api._readings import _RawVectorSample as AngleSample
 from linkerbot_hand_ros.command_interface import CommandInterface
 from linkerbot_hand_ros.node import CALLBACK_GROUPS_PER_HAND, LinkerbotHandNode
 from rclpy.lifecycle import TransitionCallbackReturn
@@ -180,6 +182,24 @@ def test_recovery_policy_is_configure_only_and_reaches_device(node_rig, name, va
     assert node.get_parameter(name).value == value
 
 
+def test_metadata_update_excludes_lifecycle_transition_but_allows_diagnostics(node_rig):
+    node, _builder = node_rig
+    assert node.trigger_configure() == TransitionCallbackReturn.SUCCESS
+    interfaces = node._interfaces
+    timer = interfaces.description_timer
+    transition = next(s for s in node.services if s.srv_name.endswith("/change_state"))
+    group = timer.callback_group
+    assert group.beginning_execution(timer)
+    try:
+        assert not transition.callback_group.can_execute(transition)
+        assert interfaces.diagnostic_timer.callback_group.can_execute(
+            interfaces.diagnostic_timer
+        )
+    finally:
+        group.ending_execution(timer)
+    assert transition.callback_group.can_execute(transition)
+
+
 def test_executor_owned_entities_use_isolated_callback_groups(node_rig):
     node, _builder = node_rig
 
@@ -189,7 +209,6 @@ def test_executor_owned_entities_use_isolated_callback_groups(node_rig):
     commands = interfaces.commands
     management = interfaces.management
     observation_groups = (
-        interfaces._capability_callback_group,
         interfaces._diagnostic_callback_group,
         management._callback_group,
     )
@@ -200,10 +219,7 @@ def test_executor_owned_entities_use_isolated_callback_groups(node_rig):
     # The executor sizes its thread pool from this count, so it must track the
     # groups a hand actually owns.
     assert CALLBACK_GROUPS_PER_HAND == len(groups)
-    assert (
-        interfaces.capability_timer.callback_group
-        is interfaces._capability_callback_group
-    )
+    assert interfaces.description_timer.callback_group is node.default_callback_group
     assert (
         interfaces.diagnostic_timer.callback_group
         is interfaces._diagnostic_callback_group
@@ -352,10 +368,7 @@ def test_cached_state_publishes_new_sequence_once_without_active_read(node_rig):
     runtime = builder.latest_runtime
     metadata = SampleMeta(
         sequence=1,
-        collected_at=time.monotonic(),
-        age_s=0.001,
-        valid=True,
-        stale=False,
+        collected_at_ns=round(time.monotonic() * 1000000000),
         connection_generation=1,
         origin=DataOrigin.DEVICE_RESPONSE,
         within_declared_range=True,
@@ -364,10 +377,7 @@ def test_cached_state_publishes_new_sequence_once_without_active_read(node_rig):
         runtime.snapshot,
         snapshot_sequence=1,
         angles=AngleSample(
-            raw=(255, 128, 204, 178, 153, 0),
-            percent=(100.0, 50.2, 80.0, 69.8, 60.0, 0.0),
-            physical_rad=(None,) * 6,
-            meta=metadata,
+            raw=(255, 128, 204, 178, 153, 0), meta=metadata, sample_name="AngleSample"
         ),
     )
     publisher = FakePublisher()
@@ -404,7 +414,60 @@ def test_query_only_cache_worker_does_not_wake_for_command_feedback(node_rig):
     assert runtime.snapshot_wait_options == [False]
 
 
-def test_cache_worker_uses_exact_change_without_rebuilding_snapshot(node_rig):
+@pytest.mark.parametrize(
+    "origin,expected_count",
+    [(DataOrigin.DEVICE_RESPONSE, 1), (DataOrigin.DEVICE_COMMAND_FEEDBACK, 0)],
+)
+def test_query_only_uses_origin_of_the_exact_snapshot_not_newer_health(
+    node_rig, origin, expected_count
+):
+    node, builder = node_rig
+    assert node.set_parameters_atomically(
+        [
+            Parameter("angle_feedback", value="query_only"),
+            Parameter("publish_rate_hz", value=0.0),
+        ]
+    ).successful
+    node.trigger_configure()
+    node.trigger_activate()
+    runtime = builder.latest_runtime
+    runtime.snapshot = replace(
+        runtime.snapshot,
+        snapshot_sequence=1,
+        angles=AngleSample(
+            (0,) * 6,
+            SampleMeta(1, 1_000_000_000, 1, origin),
+        ),
+    )
+    runtime.health = replace(
+        runtime.health,
+        channels=(
+            SimpleNamespace(
+                channel="angles",
+                data_age=SimpleNamespace(
+                    sequence=2,
+                    connection_generation=1,
+                    origin=DataOrigin.DEVICE_COMMAND_FEEDBACK
+                    if origin is DataOrigin.DEVICE_RESPONSE
+                    else DataOrigin.DEVICE_RESPONSE,
+                ),
+            ),
+        ),
+    )
+    publisher = FakePublisher()
+    state = node._interfaces.snapshot
+    original = state._angles_publisher
+    state._angles_publisher = publisher
+    before = runtime.health_get_count
+    try:
+        node._interfaces._publish_snapshot(node._device.get_snapshot())
+    finally:
+        state._angles_publisher = original
+    assert len(publisher.messages) == expected_count
+    assert runtime.health_get_count == before
+
+
+def test_cache_worker_preserves_waited_snapshot_while_checking_its_session(node_rig):
     node, builder = node_rig
     assert node.trigger_configure() == TransitionCallbackReturn.SUCCESS
     assert node.trigger_activate() == TransitionCallbackReturn.SUCCESS
@@ -416,8 +479,10 @@ def test_cache_worker_uses_exact_change_without_rebuilding_snapshot(node_rig):
     gets_before = runtime.snapshot_get_count
     interfaces.wait_and_publish_cached_state(0.001)
 
-    assert runtime.snapshot_get_count == gets_before
-    assert interfaces._last_snapshot is changed
+    # The extra cache read validates the session; its older revision must not
+    # replace the exact acquisition returned by wait_for_snapshot.
+    assert runtime.snapshot_get_count == gets_before + 1
+    assert interfaces._last_snapshot.snapshot_sequence == changed.snapshot_sequence
 
 
 def test_cache_worker_refreshes_sample_ages_after_idle_timeout(node_rig):
@@ -474,9 +539,7 @@ def test_command_callback_routes_raw_angles_without_waiting(manual_status_node_r
     assert status.stage == status.STAGE_DISPATCHED
     assert status.client_id == 29
     assert status.publisher_stamp == Time(sec=12, nanosec=34)
-    received = status.driver_received_stamp
-    accepted = status.transitions[0].stamp
-    assert (received.sec, received.nanosec) <= (accepted.sec, accepted.nanosec)
+    assert status.transitions == []
     assert commands.tracked_count == 0
 
 
@@ -613,7 +676,7 @@ def test_command_deactivate_waits_for_inflight_status_publication(
     assert commands.publish_updates() == 0
 
 
-def test_diagnostics_reads_health_without_snapshot_or_capability_access(node_rig):
+def test_diagnostics_reads_current_cache_without_device_io(node_rig):
     node, builder = node_rig
     node.trigger_configure()
     node.trigger_activate()
@@ -626,7 +689,7 @@ def test_diagnostics_reads_health_without_snapshot_or_capability_access(node_rig
     before = (
         runtime.health_get_count,
         runtime.snapshot_get_count,
-        runtime.capabilities_get_count,
+        runtime.read_count,
     )
     try:
         node._publish_diagnostics()
@@ -635,8 +698,90 @@ def test_diagnostics_reads_health_without_snapshot_or_capability_access(node_rig
 
     assert len(publisher.messages) == 1
     assert runtime.health_get_count == before[0] + 1
-    assert runtime.snapshot_get_count == before[1]
-    assert runtime.capabilities_get_count == before[2]
+    assert runtime.snapshot_get_count == before[1] + 1
+    assert runtime.read_count == before[2]
+
+
+def test_fault_diagnostics_update_while_state_publication_is_paused(node_rig):
+    node, builder = node_rig
+    assert node.set_parameters_atomically(
+        [Parameter("publish_rate_hz", value=0.0), Parameter("faults_hz", value=10.0)]
+    ).successful
+    node.trigger_configure()
+    node.trigger_activate()
+    runtime = builder.latest_runtime
+    interfaces = node._interfaces
+    old_snapshot = interfaces._last_snapshot
+    publisher = FakePublisher()
+    original = interfaces.diagnostic_publisher
+    interfaces.diagnostic_publisher = publisher
+    reads_before = runtime.read_count
+
+    def acquire(sequence, code, generation=1):
+        runtime.snapshot = replace(
+            runtime.snapshot,
+            snapshot_sequence=runtime.snapshot.snapshot_sequence + 1,
+            connection_generation=generation,
+            faults=FaultSample(
+                (code,) * 6,
+                SampleMeta(
+                    sequence,
+                    sequence * 1_000_000_000,
+                    generation,
+                    DataOrigin.DEVICE_RESPONSE,
+                ),
+                statuses=(L6FaultStatus(code),) * 6,
+            ),
+        )
+        runtime.health = replace(
+            runtime.health,
+            connection_generation=generation,
+            channels=(
+                SimpleNamespace(
+                    channel="faults",
+                    requested_hz=10.0,
+                    achieved_hz=10.0,
+                    missed_deadlines=0,
+                    timeouts=0,
+                    completed_reads=sequence,
+                    command_feedback_samples=0,
+                    feedback_samples=sequence,
+                    feedback_policy=None,
+                    paused=False,
+                    data_age=SimpleNamespace(
+                        sequence=sequence,
+                        connection_generation=generation,
+                        origin=DataOrigin.DEVICE_RESPONSE,
+                        age_s=0.0,
+                        valid=True,
+                        stale=False,
+                    ),
+                ),
+            ),
+        )
+
+    def diagnostic():
+        interfaces.publish_diagnostics()
+        return next(
+            s for s in publisher.messages[-1].status if s.name.endswith(": faults")
+        )
+
+    try:
+        acquire(1, 4)
+        result = diagnostic()
+        assert result.level == DiagnosticStatus.ERROR
+        assert "phase_a_over_current" in result.values[0].value
+        assert {v.key: v.value for v in result.values}["sequence"] == "1"
+        acquire(1, 0, generation=2)
+        assert diagnostic().level == DiagnosticStatus.OK
+        node._collection_clock.revision += 1
+        assert diagnostic().level == DiagnosticStatus.STALE
+        acquire(2, 4, generation=2)
+        assert diagnostic().level == DiagnosticStatus.ERROR
+    finally:
+        interfaces.diagnostic_publisher = original
+    assert interfaces._last_snapshot is old_snapshot
+    assert runtime.read_count == reads_before
 
 
 def test_runtime_firmware_degradation_republishes_capability_without_state_io(
@@ -662,16 +807,16 @@ def test_runtime_firmware_degradation_republishes_capability_without_state_io(
         runtime.capabilities_get_count,
     )
     try:
-        node._interfaces.publish_runtime_capabilities()
-        node._interfaces.publish_runtime_capabilities()
+        node._interfaces.publish_runtime_description()
+        node._interfaces.publish_runtime_description()
     finally:
         snapshot._capabilities_publisher = original
 
     assert len(publisher.messages) == 1
-    assert publisher.messages[0].firmware_unsupported_telemetry == ["force"]
-    assert runtime.snapshot_get_count == before[0]
+    assert "force" not in [stream.semantic for stream in publisher.messages[0].streams]
+    assert runtime.snapshot_get_count == before[0] + 4
     assert runtime.health_get_count == before[1]
-    assert runtime.capabilities_get_count == before[2] + 2
+    assert runtime.capabilities_get_count == before[2] + 6
 
 
 def test_parameter_update_contains_runtime_rollback_failures(node_rig, monkeypatch):
@@ -729,3 +874,109 @@ def test_one_hundred_lifecycle_cycles_leak_no_admin_threads():
     finally:
         node.destroy_node()
         rclpy.try_shutdown()
+
+
+def test_echo_cannot_start_while_inactive_or_on_unverified_feedback_model(node_rig):
+    node, _ = node_rig
+    result = node.set_parameters_atomically([Parameter("angle_echo_test", value=True)])
+    assert not result.successful
+    assert not node.get_parameter("angle_echo_test").value
+    node.trigger_configure()
+    node.trigger_activate()
+    result = node.set_parameters_atomically([Parameter("angle_echo_test", value=True)])
+    assert not result.successful
+    assert node._active
+    assert not node.get_parameter("angle_echo_test").value
+
+
+def test_sensor_information_service_uses_existing_worker_without_sampling_force(
+    node_rig,
+):
+    from linkerbot_hand_msgs.srv import GetSensorInfo
+
+    node, builder = node_rig
+    node.trigger_configure()
+    node.trigger_activate()
+    runtime = builder.latest_runtime
+    before = runtime.read_count
+    result = node._interfaces.management._get_sensor_info(
+        GetSensorInfo.Request(timeout_s=0.5), GetSensorInfo.Response()
+    )
+    assert result.success and result.connection_generation == 1
+    assert [s.sensor_name for s in result.sensors] == [
+        "thumb",
+        "index",
+        "middle",
+        "ring",
+        "pinky",
+    ]
+    assert list(result.sensors[0].fields) == ["fn"]
+    assert (result.sensors[0].rows, result.sensors[0].columns) == (12, 6)
+    assert not result.sensors[0].sensor_type
+    assert runtime.read_count == before
+    node.trigger_deactivate()
+    result = node._interfaces.management._get_sensor_info(
+        GetSensorInfo.Request(), GetSensorInfo.Response()
+    )
+    assert not result.success and not result.sensors
+
+
+def test_runtime_description_tracks_reconnect_when_state_publication_is_paused(
+    node_rig,
+):
+    node, builder = node_rig
+    assert node.set_parameters_atomically(
+        [Parameter("publish_rate_hz", value=0.0)]
+    ).successful
+    node.trigger_configure()
+    node.trigger_activate()
+    runtime = builder.latest_runtime
+    publisher = FakePublisher()
+    owner = node._interfaces.snapshot
+    original = owner._capabilities_publisher
+    owner._capabilities_publisher = publisher
+    reads_before = runtime.read_count
+    try:
+        node._interfaces.publish_runtime_description()
+        runtime.snapshot = replace(runtime.snapshot, connection_generation=2)
+        node._interfaces.publish_runtime_description()
+        node._interfaces.publish_runtime_description()
+        assert publisher.messages[-1].connection_generation == 2
+        assert [m.connection_generation for m in publisher.messages].count(2) == 1
+        assert runtime.read_count == reads_before
+    finally:
+        owner._capabilities_publisher = original
+
+
+def test_description_does_not_pair_a_profile_with_a_crossed_connection(
+    node_rig, monkeypatch
+):
+    node, builder = node_rig
+    assert node.set_parameters_atomically(
+        [Parameter("publish_rate_hz", value=0.0)]
+    ).successful
+    node.trigger_configure()
+    node.trigger_activate()
+    runtime = builder.latest_runtime
+    publisher = FakePublisher()
+    owner = node._interfaces.snapshot
+    original_publisher = owner._capabilities_publisher
+    owner._capabilities_publisher = publisher
+    original_profile = runtime._get_profile
+    calls = 0
+
+    def reconnect_during_profile_read():
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            runtime.snapshot = replace(runtime.snapshot, connection_generation=2)
+        return original_profile()
+
+    monkeypatch.setattr(runtime, "_get_profile", reconnect_during_profile_read)
+    try:
+        node._interfaces.publish_runtime_description()
+        assert not publisher.messages
+        node._interfaces.publish_runtime_description()
+        assert publisher.messages[-1].connection_generation == 2
+    finally:
+        owner._capabilities_publisher = original_publisher

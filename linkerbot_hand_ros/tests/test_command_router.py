@@ -45,7 +45,7 @@ class RecordingDevice:
     error: Exception | None = None
 
     @staticmethod
-    def get_capabilities():
+    def _get_profile():
         return RecordingCapabilities()
 
     def __getattr__(self, name):

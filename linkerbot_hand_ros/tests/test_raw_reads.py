@@ -1,3 +1,6 @@
+from linkerbot_hand.api._device_info import DeviceInfo
+from linkerbot_hand.api._readings import SampleMeta
+
 """ROS raw reads through the real SDK runtime and an in-memory protocol peer."""
 
 import threading
@@ -12,11 +15,9 @@ from linkerbot_hand import (
     CommandSemantic,
     CommandStage,
     DataOrigin,
-    DeviceInfo,
     ErrorCode,
     HandDevice,
     ReadMode,
-    SampleMeta,
     TelemetrySemantic,
 )
 from linkerbot_hand.protocols import (
@@ -38,8 +39,7 @@ from linkerbot_hand_msgs.msg import (
     HandCommandStatusBatch,
     HandJointCommand,
     HandRawCommand,
-    HandTelemetry,
-    SampleMetadata,
+    HandStateTelemetry,
 )
 from linkerbot_hand_msgs.srv import GetRawValues, Recover
 
@@ -250,7 +250,7 @@ def rig(request):
 @pytest.mark.parametrize("rig", SUPPORTED_MODELS, indirect=True)
 def test_declared_raw_services_query_fresh_samples_over_dds(rig):
     device = rig.driver._require_device()
-    capabilities = device.get_capabilities()
+    capabilities = device._get_profile()
     services = {
         rig.driver.resolve_service_name(service.srv_name)
         for service in rig.driver._interfaces.management._services
@@ -262,44 +262,24 @@ def test_declared_raw_services_query_fresh_samples_over_dds(rig):
         )
         if capability is None or not capability.device_queried:
             continue
-        states = []
-        subscription = rig.consumer.create_subscription(
-            HandTelemetry,
-            f"/linkerbot_hand/state/{semantic.value}",
-            states.append,
-            STATE_QOS,
-        )
-        try:
-            rig.spin_until(
-                lambda subscription=subscription: rig.consumer.count_publishers(
-                    subscription.topic_name
-                )
+        assert semantic not in rig.driver._interfaces.snapshot._telemetry_publishers
+        for value in (12, 13):
+            before = len(rig.peer.sent)
+            old = getattr(device.get_snapshot(), semantic.value)
+            rig.peer.value = value
+            response = rig.call(semantic)
+            assert response.success, response.message
+            assert len(rig.peer.sent) == before + 1
+            assert rig.peer.sent[-1] == ("read", semantic)
+            assert list(response.raw) == [value] * len(capability.channels)
+            assert response.unit == (capability.raw_unit or "")
+            refreshed = getattr(device.get_snapshot(), semantic.value)
+            assert refreshed.meta.sequence > (old.meta.sequence if old else 0)
+            assert (response.header.stamp.sec, response.header.stamp.nanosec) == (
+                refreshed.meta.collected_at.sec,
+                refreshed.meta.collected_at.nanosec,
             )
-            for value in (12, 13):
-                before = len(rig.peer.sent)
-                old = getattr(device.get_snapshot(), semantic.value)
-                rig.peer.value = value
-                response = rig.call(semantic)
-                assert response.success, response.message
-                assert len(rig.peer.sent) == before + 1
-                assert rig.peer.sent[-1] == ("read", semantic)
-                state = response.state
-                assert state.semantic == semantic.value
-                assert list(state.raw) == [value] * len(capability.channels)
-                assert state.meta.sequence > old.meta.sequence
-                assert state.meta.valid and state.meta.connection_generation == 1
-                assert state.device_queried
-                assert state.device_measured is capability.device_measured
-                assert state.raw_unit == (capability.raw_unit or "")
-                assert state.raw_scale_note == (capability.raw_scale_note or "")
-                assert state.unit_confidence == capability.unit_confidence.value
-                rig.spin_until(
-                    lambda states=states, sequence=state.meta.sequence: any(
-                        s.meta.sequence == sequence for s in states
-                    )
-                )
-        finally:
-            rig.consumer.destroy_subscription(subscription)
+            assert response.header.frame_id == ""
     # Management queries never enable extra polling channels or send setters.
     assert not any(message[0] == "write" for message in rig.peer.sent)
     assert all(metrics.requested_hz == 0 for metrics in device.get_health().channels)
@@ -312,37 +292,37 @@ def test_declared_raw_services_query_fresh_samples_over_dds(rig):
             "L6",
             TelemetrySemantic.CONFIGURED_SPEEDS,
             "set_speeds",
-            SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE,
+            DataOrigin.DEVICE_CONFIG_RESPONSE,
         ),
         (
             "O6",
             TelemetrySemantic.CURRENT_LIMITS,
             "set_current_limits",
-            SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE,
+            DataOrigin.DEVICE_CONFIG_RESPONSE,
         ),
         (
             "L30",
             TelemetrySemantic.CONFIGURED_SPEEDS,
             "set_speeds",
-            SampleMetadata.ORIGIN_COMMAND_CACHE,
+            DataOrigin.COMMAND_CACHE,
         ),
         (
             "L30",
             TelemetrySemantic.CURRENT_LIMITS,
             "set_current_limits",
-            SampleMetadata.ORIGIN_COMMAND_CACHE,
+            DataOrigin.COMMAND_CACHE,
         ),
         (
             "L20Lite",
             TelemetrySemantic.CONFIGURED_SPEEDS,
             "set_speeds",
-            SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE,
+            DataOrigin.DEVICE_CONFIG_RESPONSE,
         ),
         (
             "L20Lite",
             TelemetrySemantic.CURRENT_LIMITS,
             "set_current_limits",
-            SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE,
+            DataOrigin.DEVICE_CONFIG_RESPONSE,
         ),
     ],
     indirect=["rig"],
@@ -355,11 +335,12 @@ def test_command_derived_reads_preserve_cache_without_device_io(
     missing = rig.call(semantic)
     assert not missing.success
     assert missing.error_code == ErrorCode.UNSUPPORTED_OPERATION.value
-    assert not missing.state.meta.valid
+    assert list(missing.raw) == []
+    assert (missing.header.stamp.sec, missing.header.stamp.nanosec) == (0, 0)
     assert len(rig.peer.sent) == before
 
-    count = len(device.get_capabilities().telemetry_channel(semantic).channels)
-    command_capability = device.get_capabilities().command(
+    count = len(device._get_profile().telemetry_channel(semantic).channels)
+    command_capability = device._get_profile().command(
         CommandSemantic(setter.removeprefix("set_"))
     )
     values = [command_capability.range_for(index).minimum for index in range(count)]
@@ -370,23 +351,30 @@ def test_command_derived_reads_preserve_cache_without_device_io(
     for _ in range(2):
         response = rig.call(semantic)
         assert response.success, response.message
-        assert list(response.state.raw) == values
-        assert response.state.meta.origin == origin
-        assert response.state.meta.sequence == first_sample.meta.sequence
-        assert response.state.meta.age_s >= first_sample.meta.age_s
-        assert response.state.meta.valid and response.state.meta.stale
-        assert not response.state.device_queried
-        assert not response.state.device_measured
+        assert list(response.raw) == values
+        assert (
+            next(
+                channel.data_age.origin
+                for channel in device.get_health().channels
+                if channel.channel == semantic.value
+            )
+            == origin
+        )
         assert "no device query performed" in response.message
         cached = getattr(device.get_snapshot(), semantic.value)
+        assert cached.meta.sequence == first_sample.meta.sequence > 0
         assert cached.meta.collected_at == first_sample.meta.collected_at
+        assert (response.header.stamp.sec, response.header.stamp.nanosec) == (
+            first_sample.meta.collected_at.sec,
+            first_sample.meta.collected_at.nanosec,
+        )
     assert len(rig.peer.sent) == before
 
 
 @pytest.mark.parametrize("rig", ["O6", "L20", "L20Lite"], indirect=True)
 def test_live_current_polling_is_separate_from_configuration(rig):
     device = rig.driver._require_device()
-    has_echo_cache = device.get_capabilities().model in {"O6", "L20Lite"}
+    has_echo_cache = device._get_profile().model in {"O6", "L20Lite"}
     services = {
         rig.driver.resolve_service_name(service.srv_name)
         for service in rig.driver._interfaces.management._services
@@ -400,23 +388,27 @@ def test_live_current_polling_is_separate_from_configuration(rig):
 
     states = []
     subscription = rig.consumer.create_subscription(
-        HandTelemetry, "/linkerbot_hand/state/currents", states.append, STATE_QOS
+        HandStateTelemetry, "/linkerbot_hand/state/currents", states.append, STATE_QOS
     )
     try:
         rig.spin_until(lambda: rig.consumer.count_publishers(subscription.topic_name))
         assert rig.driver.set_parameters_atomically(
             [Parameter("current_hz", value=10.0)]
         ).successful
-        rig.spin_until(lambda: any(state.meta.valid for state in states))
-        state = next(state for state in states if state.meta.valid)
-        assert state.semantic == "currents"
-        assert state.device_measured and state.device_queried
-        assert state.meta.origin == SampleMetadata.ORIGIN_DEVICE_RESPONSE
-        assert list(state.raw) == [rig.peer.value] * len(state.channel_names)
-        assert state.raw_unit == "count"
+        rig.spin_until(lambda: bool(states))
+        state = states[0]
+        assert (
+            next(
+                c.data_age.origin
+                for c in device.get_health().channels
+                if c.channel == "currents"
+            )
+            == DataOrigin.DEVICE_RESPONSE
+        )
+        assert list(state.raw) == [rig.peer.value] * len(device._get_profile().joints)
         limit_sample = device.get_snapshot().current_limits
         if has_echo_cache:
-            assert limit_sample is not None and not limit_sample.meta.valid
+            assert limit_sample is None
         else:
             assert limit_sample is None
         assert not any(message[0] == "write" for message in rig.peer.sent)
@@ -455,7 +447,7 @@ def test_echo_topics_and_services_do_not_replace_live_measurements(
     rig, command_semantic, feedback_semantic, live_getter
 ):
     device = rig.driver._require_device()
-    feedback_capability = device.get_capabilities().telemetry_channel(feedback_semantic)
+    feedback_capability = device._get_profile().telemetry_channel(feedback_semantic)
     # The matching SDK source is required; an older SDK must fail, not skip.
     assert feedback_capability is not None
     assert feedback_capability.read_mode is ReadMode.COMMAND_RESPONSE
@@ -465,8 +457,8 @@ def test_echo_topics_and_services_do_not_replace_live_measurements(
     assert actual.raw == (11,) * count
     states, statuses = [], []
     state_subscription = rig.consumer.create_subscription(
-        HandTelemetry,
-        f"/linkerbot_hand/state/{feedback_semantic.value}",
+        HandStateTelemetry,
+        f"/linkerbot_hand/state/{live_attribute}",
         states.append,
         STATE_QOS,
     )
@@ -498,14 +490,19 @@ def test_echo_topics_and_services_do_not_replace_live_measurements(
                 for status in statuses
             )
         )
-        rig.spin_until(lambda: any(state.meta.valid for state in states))
-        feedback = next(state for state in states if state.meta.valid)
-        assert list(feedback.raw) == [190] * count
-        assert feedback.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
-        assert not feedback.device_measured and not feedback.device_queried
-        assert feedback.raw_unit == "count"
-        assert feedback.channel_names == list(feedback_capability.channels)
-        assert feedback.meta.connection_generation == actual.meta.connection_generation
+        readback = rig.call(feedback_semantic)
+        assert readback.success
+        feedback = getattr(device.get_snapshot(), feedback_semantic.value)
+        assert list(readback.raw) == [190] * count
+        assert list(readback.raw) == list(feedback.raw)
+        assert (
+            next(
+                c.data_age.origin
+                for c in device.get_health().channels
+                if c.channel == feedback_semantic.value
+            )
+            == DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
         unchanged = getattr(device.get_snapshot(), live_attribute)
         assert unchanged.raw == actual.raw
         assert unchanged.meta.sequence == actual.meta.sequence
@@ -515,10 +512,7 @@ def test_echo_topics_and_services_do_not_replace_live_measurements(
         before = len(rig.peer.sent)
         response = rig.call(feedback_semantic)
         assert response.success
-        assert list(response.state.raw) == [190] * count
-        assert response.state.meta.sequence == feedback.meta.sequence
-        assert response.state.meta.origin == feedback.meta.origin
-        assert not response.state.device_measured and not response.state.device_queried
+        assert list(response.raw) == list(readback.raw)
         assert (
             getattr(device.get_snapshot(), feedback_semantic.value).meta.collected_at
             == cached.meta.collected_at
@@ -527,7 +521,26 @@ def test_echo_topics_and_services_do_not_replace_live_measurements(
         rig.peer.value = 12
         new_actual = getattr(device, live_getter)(timeout=1)
         assert new_actual.raw == (12,) * count
-        assert new_actual.meta.origin is DataOrigin.DEVICE_RESPONSE
+        rig.spin_until(
+            lambda: any(
+                state.header.stamp.sec == new_actual.meta.collected_at.sec
+                and state.header.stamp.nanosec == new_actual.meta.collected_at.nanosec
+                and list(state.raw) == [12] * count
+                for state in states
+            )
+        )
+        assert (
+            feedback_semantic
+            not in rig.driver._interfaces.snapshot._telemetry_publishers
+        )
+        assert (
+            next(
+                c.data_age.origin
+                for c in device.get_health().channels
+                if c.channel == live_attribute
+            )
+            is DataOrigin.DEVICE_RESPONSE
+        )
         assert new_actual.meta.sequence > actual.meta.sequence
         assert rig.peer.sent[-1] == ("read", TelemetrySemantic(live_attribute))
         assert (
@@ -553,7 +566,7 @@ def test_failed_echo_keeps_cache_service_unavailable_without_querying(
     rig, command_semantic, feedback_semantic, live_getter
 ):
     device = rig.driver._require_device()
-    capability = device.get_capabilities().telemetry_channel(feedback_semantic)
+    capability = device._get_profile().telemetry_channel(feedback_semantic)
     assert capability is not None and capability.read_mode is ReadMode.COMMAND_RESPONSE
     rig.peer.drop_writes = True
     handle = getattr(device, "set_" + command_semantic.value)(
@@ -565,7 +578,7 @@ def test_failed_echo_keeps_cache_service_unavailable_without_querying(
     response = rig.call(feedback_semantic)
     assert not response.success
     assert response.error_code == ErrorCode.UNSUPPORTED_OPERATION.value
-    assert not response.state.meta.valid
+    assert list(response.raw) == []
     assert len(rig.peer.sent) == before
     assert getattr(device, live_getter)(timeout=1).raw == (11,) * len(
         capability.channels
@@ -587,12 +600,17 @@ def test_o6_failed_limit_write_preserves_the_last_complete_echo(rig):
     before = len(rig.peer.sent)
     response = rig.call(TelemetrySemantic.CURRENT_LIMITS)
     assert response.success
-    assert list(response.state.raw) == [190] * 6
-    assert response.state.meta.sequence == cached.meta.sequence
+    assert list(response.raw) == [190] * 6
+    snapshot = device.get_snapshot()
+    assert snapshot.current_limits.meta == cached.meta
     assert (
-        response.state.meta.connection_generation == cached.meta.connection_generation
+        next(
+            c.data_age.origin
+            for c in device.get_health().channels
+            if c.channel == "current_limits"
+        )
+        == DataOrigin.DEVICE_CONFIG_RESPONSE
     )
-    assert response.state.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
     assert (
         device.get_snapshot().current_limits.meta.collected_at
         == cached.meta.collected_at
@@ -607,70 +625,51 @@ def test_o6_recovery_invalidates_limit_cache_until_a_new_write_echo(rig):
     handle = device.set_current_limits([200] * 6)
     assert handle.wait(1) is CommandStage.ACKNOWLEDGED
     old = device.get_snapshot().current_limits
-    assert old.meta.valid and old.raw == (190,) * 6
+    old_generation = device.get_snapshot().connection_generation
+    assert old.raw == (190,) * 6
 
-    states = []
-    subscription = rig.consumer.create_subscription(
-        HandTelemetry, "/linkerbot_hand/state/current_limits", states.append, STATE_QOS
-    )
     recovery = rig.consumer.create_client(Recover, "/linkerbot_hand/recover")
     try:
-        rig.spin_until(
-            lambda: (
-                rig.consumer.count_publishers(subscription.topic_name)
-                and recovery.service_is_ready()
-            )
-        )
+        rig.spin_until(recovery.service_is_ready)
         future = recovery.call_async(Recover.Request(timeout_s=1.0))
         rig.spin_until(future.done)
         assert future.result().success, future.result().message
         snapshot = device.get_snapshot()
         generation = snapshot.connection_generation
-        assert generation > old.meta.connection_generation
-        assert snapshot.current_limits is not None
-        assert not snapshot.current_limits.meta.valid
-        assert snapshot.current_limits.meta.connection_generation == generation
+        assert generation > old_generation
+        assert snapshot.current_limits is None
         before = len(rig.peer.sent)
         missing = rig.call(TelemetrySemantic.CURRENT_LIMITS)
         assert not missing.success
         assert missing.error_code == ErrorCode.UNSUPPORTED_OPERATION.value
-        assert not missing.state.meta.valid
+        assert list(missing.raw) == []
         assert len(rig.peer.sent) == before
 
         # Live current can refresh without making the new limit cache valid.
         rig.peer.value = 12
         measured = device.get_currents(timeout=1)
         assert measured.raw == (12,) * 6
-        assert measured.meta.connection_generation == generation
-        assert not device.get_snapshot().current_limits.meta.valid
-        rig.spin_until(
-            lambda: any(
-                s.meta.connection_generation == generation and not s.meta.valid
-                for s in states
-            )
-        )
-        assert not any(
-            s.meta.connection_generation == generation and s.meta.valid for s in states
-        )
+        assert device.get_snapshot().connection_generation == generation
+        assert device.get_snapshot().current_limits is None
 
         rig.peer.echo_value = 180
         handle = device.set_current_limits([200] * 6)
         assert handle.wait(1) is CommandStage.ACKNOWLEDGED
         response = rig.call(TelemetrySemantic.CURRENT_LIMITS)
         assert response.success
-        assert list(response.state.raw) == [180] * 6
-        assert response.state.meta.connection_generation == generation
+        assert list(response.raw) == [180] * 6
+        assert device.get_snapshot().connection_generation == generation
         assert (
-            response.state.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
-        )
-        assert not response.state.device_measured and not response.state.device_queried
-        rig.spin_until(
-            lambda: any(
-                s.meta.connection_generation == generation
-                and s.meta.valid
-                and list(s.raw) == [180] * 6
-                for s in states
+            next(
+                c.data_age.origin
+                for c in device.get_health().channels
+                if c.channel == "current_limits"
             )
+            == DataOrigin.DEVICE_CONFIG_RESPONSE
+        )
+        assert (
+            TelemetrySemantic.CURRENT_LIMITS
+            not in rig.driver._interfaces.snapshot._telemetry_publishers
         )
         unchanged = device.get_snapshot().currents
         assert unchanged.raw == measured.raw
@@ -678,7 +677,6 @@ def test_o6_recovery_invalidates_limit_cache_until_a_new_write_echo(rig):
         assert unchanged.meta.collected_at == measured.meta.collected_at
     finally:
         rig.consumer.destroy_client(recovery)
-        rig.consumer.destroy_subscription(subscription)
 
 
 @pytest.mark.parametrize("timeout", [0.0, -1.0, float("nan"), float("inf"), 1.9])
@@ -695,16 +693,16 @@ def test_raw_read_reports_timeout_without_successful_state(rig):
     response = rig.call(TelemetrySemantic.CONFIGURED_SPEEDS, 0.05)
     assert not response.success
     assert response.error_code == ErrorCode.TIMEOUT.value
-    assert not response.state.meta.valid
+    assert list(response.raw) == []
 
 
 def test_firmware_disabled_read_is_rejected_without_io(rig, monkeypatch):
     device = rig.driver._require_device()
     capabilities = replace(
-        device.get_capabilities(),
+        device._get_profile(),
         firmware_unsupported_telemetry=(TelemetrySemantic.CONFIGURED_SPEEDS,),
     )
-    monkeypatch.setattr(device, "get_capabilities", lambda: capabilities)
+    monkeypatch.setattr(device, "_get_profile", lambda: capabilities)
     before = len(rig.peer.sent)
     response = rig.call(TelemetrySemantic.CONFIGURED_SPEEDS)
     assert not response.success

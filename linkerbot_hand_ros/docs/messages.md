@@ -1,55 +1,60 @@
 # Message fields
 
-`linkerbot_hand_msgs` defines ROS messages and services independently of hand models. Build the message package, driver, GUI and application nodes with the same interface version.
+This version requires the matching minimal SDK contract (`SampleTimestamp`, raw/meta and clock injection), provided by [SDK PR #248](https://github.com/linker-bot/linkerbot-hand-python-sdk/pulls/248). A matching Python package version alone does not establish compatibility; use that branch until it is merged, rather than an SDK main that still has the previous contract.
 
-## Inspect complete definitions
+Version 3.0 changes the ROSIDL ABI. Stop old nodes and rebuild messages, driver, Web and downstream consumers together in a fresh workspace. Do not overlay old installed interfaces.
 
-```bash
-ros2 interface show linkerbot_hand_msgs/msg/HandCapabilities
-ros2 interface show linkerbot_hand_msgs/msg/HandJointState
-ros2 interface show linkerbot_hand_msgs/msg/HandCommandStatusBatch
-ros2 interface show linkerbot_hand_msgs/srv/GetRawValues
-```
+## Default state
 
-Endpoint names and QoS are in [ROS 2 API](ros_api.md).
+Angles (`HandJointState`) and measured speed, current, torque, temperature and voltage (`HandStateTelemetry`) use `header`, `unit`, `raw`, in that order. `unit` is a string copied from the SDK sample; an empty string means unknown. Readings are not rescaled. `HandDeviceInfo` on the topic and in `get_device_info.info` has neither `meta` nor `header`.
 
-## Capabilities and identity
+Public sample messages do not carry sequence or connection generation. `HandTelemetry` and `SampleMetadata` are removed; rebuild subscribers to torque/voltage with `HandStateTelemetry`. Per-channel counters and connection isolation remain internal. Simulation time zero is valid. `HandStallProtectionState` contains `header`, `detection_times[]`, `thresholds[]`, `hold_currents[]` and one corresponding `*_unit` string per array; its stamp is the oldest acquisition among the included settings, and unsupported thresholds are empty. Management services keep their existing flat arrays and headers.
 
-`HandCapabilities.identity` describes model, side and identity verification. `joints` defines array order, raw ranges and percent mappings. `commands`, `telemetry` and `operations` determine available interfaces; `force_fields` describes current tactile fields.
+Collection time is copied exactly from the SDK's sec/nanosec acquisition stamp. The driver injects its ROS clock at acquisition, including use_sim_time, while scheduling and timeouts remain monotonic. Clock-source changes or backward jumps suppress old cached samples until new acquisitions arrive. Configure Web with the same use_sim_time as its drivers; synchronize clocks across hosts. Use the channel's stale_after_s and collection time for freshness, and reset application state when reconnecting. Public stamped messages alone cannot identify every delayed sample from a previous connection.
 
-Capabilities published during configure are declared metadata. After activate, wait for `identity.verified=true`. Optional-query firmware degradation republishes capabilities; keep the latest copy. Check `has_*` or `VersionField.available` for optional identity values. `reported_side` is the side reported by the device.
+## Device identity and internal layout
 
-## Sample metadata
+Device identity is published once through `~/device_info`, without a duplicate capability tree. Missing strings are empty; versions retain `text`. Necessary numeric presence markers remain.
 
-Angles, telemetry and tactile samples carry `SampleMetadata`:
+The public `~/capabilities` topic and `HandCapabilities` are removed. The paired `HandCommandClient` and Web automatically consume compact private metadata for actual control bounds, joint order, tactile layouts and connection isolation. This integration topic is still visible in the ROS graph; it is not a user capability directory. Use `client.model`, `client.joint_names` and `client.is_ready()`; read serial numbers and versions from `device_info`. Existing capability subscribers must migrate and rebuild with the matching message package.
 
-| Field | Meaning |
-| --- | --- |
-| `collected_at` | Acquisition time projected into the ROS clock |
-| `sequence` | SDK sample sequence; repeated publication can describe validity changes |
-| `age_s`, `stale` | Sample age and staleness |
-| `valid`, `within_declared_range` | Sample validity and declared-range check |
-| `connection_generation` | Connection generation; rebuild the baseline after recovery |
-| `origin` | Device query, report, configuration reply, command feedback or local command cache |
+Angle messages no longer repeat joint names or derived arrays/masks. SDK callers can explicitly use `get_angles(timeout=..., formats=("percent",))`; raw remains available. Missing mappings reject the request before I/O. ROS clients can reuse SDK conversion functions and the model conversion mappings. Web computes percentages for display. Optional `publish_joint_states:=true` publishes `sensor_msgs/msg/JointState` on `~/joint_states`. For now, `position` contains the unchanged raw counts (0–255 on these models), not radians. `header.stamp` is the angle acquisition timestamp, identical to `~/state/angles.header.stamp`; `name`, `velocity` and `effort` are empty. Array order follows the model joint order. This raw view is not suitable for consumers expecting physical joint positions.
 
-Cache reads retain original acquisition time and sequence. Service success and message reception time alone do not establish freshness.
+## Tactile and faults
 
-## Angles and telemetry
+All `state/force_*` topics use `HandForceField`: `header, rows, cols, units, layout, fields, sensors`. Each sensor contains only `raw`. Invalid points are NaN, an empty raw array means the field is missing, and zero remains a valid reading.
 
-`HandJointState.joint_names`, `raw`, `percent` and `physical_rad` align. Check `percent_valid` and `physical_rad_valid` separately; placeholder zeros are not valid angles.
+The duplicate tactile/tactile_sensors/normal_force_resultant/state/force outputs and their six custom message types are removed. Subscribe to force_fn/force_fns or the corresponding named field. Static sensor type, occupancy and supported fields come from get_sensor_info; Web uses the same source. Independent scalar updates retain old matrix timestamps. FnS is never manufactured by summing Fn. See [tactile data](force.md).
 
-`HandTelemetry` retains `semantic`, `channel_names`, `raw`, `raw_unit`, `raw_scale_note`, `unit_confidence`, `device_measured` and `device_queried`. `device_queried` describes channel capability; `meta.origin` identifies the sample source. Configuration values are not measured feedback.
+Decoded faults use standard `/diagnostics`, named `<driver full name>: faults`. Missing or stale acquisitions produce STALE; unknown faults remain faults. The old faults/fault_statuses custom topics and message types are removed. faults_hz controls acquisition; diagnostic_rate_hz controls publication. Diagnostics read the latest SDK cache without device I/O, independently of state publication; `publish_rate_hz=0` does not pause fault diagnostics.
 
-## Commands and status
+## Command summaries
 
-`HandJointCommand` uses `representation=1` (percent) or `2` (raw). Other per-axis commands use `HandRawCommand.raw`. Correlate topic commands by nonzero `client_id` and `user_sequence`.
-
-Each `HandCommandStatusBatch.statuses[]` entry retains its command key, driver reception time and complete `transitions[]` history. Iterate the whole batch and match both IDs; `ACKNOWLEDGED` does not prove mechanical arrival. Service writes use their returned `command_id`; see [application integration](business_integration.md).
-
-## Faults and tactile data
-
-`HandJointFaultStatus` retains the raw byte, `supported_flags`, reserved bits and explanations. Only supported flags have defined meaning; false unsupported flags do not prove normal operation. L6 MCU/motor temperatures, overloads and phase-current flags remain separate. L20 communication, self-test, soft lock, stall and rotor lock remain separate.
-
-Tactile data uses `HandTactileState` (matrices), `HandTactileSensorState` (descriptors) and `HandForceField` (named fields). Missing sensors retain identity and empty arrays. Do not insert zeros or sum cells to manufacture FnS. See [tactile data](force.md) for complete layouts.
+Correlation IDs, stage, sent_frames and errors remain. transitions is empty by default; explicitly set `publish_command_history=true` to include diagnostic history. The benchmark enables this option. Acceptance, dispatch and ACK do not prove mechanical arrival.
 
 [Back to overview](getting_started.md) · [简体中文](zh/messages.md)
+
+## Configuration endpoints
+
+Nine configuration state topics are removed; use their existing `GetRawValues`
+services. Six configuration command topics and corresponding `HandCommandClient`
+publishing methods are replaced by `SetRawValues` services. Real-time raw and tactile
+message layouts do not change. See [API migration](ros_api.md#configuration-migration).
+The retained `state/stall_protection` is a configuration snapshot, not a fault event;
+it uses reliable transient-local depth-one QoS for late subscribers. Check its
+original acquisition time and connection generation before treating it as current.
+
+Source the ROS underlay, rebuild the message package, driver, GUI and affected consumers together, then source the matching install overlay. Roll back all those components together; mixed schemas are not supported on changed interfaces. Stamped samples carry acquisition time, not sequence or connection generation, so not all delayed samples from a previous connection can be identified.
+
+`ForceSensorValue` no longer contains `online`; only `raw` remains. Rebuild the
+message package, driver, Web GUI and downstream subscribers against the same
+message version. Query failures retain the existing error and diagnostic paths;
+this change does not introduce partial query results.
+
+## SDK unit passthrough
+
+Numeric state `unit` is copied from the SDK; `GetRawValues` responses also return it. Stall snapshots and `GetStallProtection` responses carry `detection_times_unit`, `thresholds_unit` and `hold_currents_unit`.
+
+High-rate `HandForceField.units[i]` corresponds to `sensors[i]`, beside `rows/cols`. Low-rate sensor information uses `units[j]` for `fields[j]`. Unknown entries remain empty strings without shifting slots. ROS and Web do not infer physical units.
+
+This change connects the fields using existing SDK metadata only; model units and scales will be completed later. The uint8-to-string change and added message/service fields require rebuilding messages, driver, Web and downstream nodes together.

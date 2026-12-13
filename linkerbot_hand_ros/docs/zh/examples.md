@@ -2,15 +2,14 @@
 
 先按[快速开始](quick_start.md)激活驱动。多手使用实际路径替换 `/linkerbot_hand`；所有数组顺序与范围来自设备能力。
 
-## 读取能力和反馈
+## 查看实际字段话题和反馈
 
 ```bash
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ros2 topic echo /linkerbot_hand/command/status
 ```
 
-确认身份已验证、角度 `meta.valid=true`、`stale=false`，连接代次正确。逐轴检查 `percent_valid`；L6 使用角度前还须确认[位置模式](l6.md#型号差异与管理)。
+确认身份已验证、角度序号非零、采集时间新鲜且连接代次正确；派生格式使用型号转换器。L6 使用角度前还须确认[位置模式](l6.md#型号差异与管理)。
 
 ## 发送一个 O6 角度目标
 
@@ -116,7 +115,7 @@ ros2 service call /linkerbot_hand/recover \
   linkerbot_hand_msgs/srv/Recover '{timeout_s: 1.0}'
 ```
 
-配置回读可能是主动查询、设备回复缓存或本地命令缓存，检查 `state.meta`、单位和[读取模式](models.md#配置读取的三种结果)。服务只在能力支持时暴露。
+配置回读可能是主动查询、设备回复缓存或本地命令缓存，请参考型号单位和[读取模式](models.md#配置读取的三种结果)。服务只在能力支持时暴露。
 
 恢复前停止目标生产，恢复后等待新代次的有效状态并显式发送新目标，不重放旧目标。协议下发或 ACK 均不等于机械到位；到位容差与稳定时间由[业务节点](business_integration.md)判断。
 

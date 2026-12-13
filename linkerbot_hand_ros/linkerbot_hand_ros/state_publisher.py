@@ -7,56 +7,41 @@ import threading
 from linkerbot_hand import (
     AngleFeedbackPolicy,
     DataOrigin,
-    DeviceCapabilities,
     HandSnapshot,
-    SampleMeta,
-    SampleProjection,
     TelemetrySemantic,
 )
+from linkerbot_hand.api.sensor_info import sensor_info_from_profile
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from rclpy.lifecycle import LifecycleNode
 
 from linkerbot_hand_msgs.msg import (
-    HandCapabilities,
+    HandDeviceDescription,
     HandDeviceInfo,
-    HandFaultStatusState,
     HandForceField,
     HandJointState,
-    HandNormalForceResultant,
     HandStallProtectionState,
-    HandTactileSensorState,
-    HandTactileState,
-    HandTelemetry,
+    HandStateTelemetry,
 )
 
 from .conversion import (
-    capabilities_to_message,
+    device_description_to_message,
     device_info_to_message,
-    fault_statuses_to_message,
     force_field_to_message,
-    force_sample_to_messages,
     make_angle_message,
     stall_protection_to_message,
-    telemetry_sample_to_message,
     update_angle_message,
+)
+from .conversion.state import (
+    state_telemetry_to_message,
 )
 from .qos import HIGH_RATE_PUBLISHER_EVENTS, METADATA_QOS, STATE_QOS
 
 _SAMPLE_ATTRIBUTES = {
     TelemetrySemantic.MEASURED_SPEEDS: "measured_speeds",
-    TelemetrySemantic.CONFIGURED_SPEEDS: "configured_speeds",
-    TelemetrySemantic.CONFIGURED_ACCELERATIONS: "configured_accelerations",
     TelemetrySemantic.CURRENTS: "currents",
-    TelemetrySemantic.CURRENT_LIMITS: "current_limits",
-    TelemetrySemantic.TORQUES_LIMITS: "torques_limits",
     TelemetrySemantic.TORQUES: "torques",
     TelemetrySemantic.TEMPERATURES: "temperatures",
-    TelemetrySemantic.FAULTS: "faults",
     TelemetrySemantic.VOLTAGES: "voltages",
-    TelemetrySemantic.MOTION_TIMES: "motion_times",
-    TelemetrySemantic.LIMIT_COMPENSATIONS: "limit_compensations",
-    TelemetrySemantic.POSITION_KP: "position_kp",
-    TelemetrySemantic.POSITION_KD: "position_kd",
-    TelemetrySemantic.TORQUE_KD: "torque_kd",
 }
 _STALL_ATTRIBUTES = (
     "stall_detection_times",
@@ -83,6 +68,16 @@ class SnapshotPublisher:
         self._telemetry_publishers = {}
         self._force_field_publishers = {}
         self._published: dict[str, object] = {}
+        self._generation = 0
+        self._published_generation = -1
+        self._session = None
+        self._clock_floors = {}
+        self._fault_session = (
+            None,
+            getattr(getattr(node, "_collection_clock", None), "revision", 0),
+        )
+        self._fault_clock_floor = 0
+        self._joint_states_publisher = None
         self._published_capabilities: DeviceCapabilities | None = None
         self._set_conversion_capabilities(capabilities)
 
@@ -94,11 +89,10 @@ class SnapshotPublisher:
         plain_publishers = self._plain_publishers
         lifecycle_publishers = self._lifecycle_publishers
         telemetry_publishers = self._telemetry_publishers
-        force_field_publishers = self._force_field_publishers
         try:
             capabilities_publisher = node.create_publisher(
-                HandCapabilities,
-                "~/capabilities",
+                HandDeviceDescription,
+                "~/_internal/description",
                 METADATA_QOS,
                 event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
             )
@@ -117,6 +111,16 @@ class SnapshotPublisher:
                 event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
             )
             lifecycle_publishers.append(angles_publisher)
+            if node.get_parameter("publish_joint_states").value:
+                from sensor_msgs.msg import JointState
+
+                self._joint_states_publisher = node.create_lifecycle_publisher(
+                    JointState,
+                    "~/joint_states",
+                    STATE_QOS,
+                    event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
+                )
+                lifecycle_publishers.append(self._joint_states_publisher)
             for semantic in _SAMPLE_ATTRIBUTES:
                 # Declared presence on purpose, not ``telemetry_supported()``.
                 # Publishers are built once per configure from the declared
@@ -127,86 +131,22 @@ class SnapshotPublisher:
                 if capabilities.telemetry_channel(semantic) is None:
                     continue
                 publisher = node.create_lifecycle_publisher(
-                    HandTelemetry,
+                    HandStateTelemetry,
                     f"~/state/{semantic.value}",
                     STATE_QOS,
                     event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
                 )
                 telemetry_publishers[semantic] = publisher
                 lifecycle_publishers.append(publisher)
-            force_capability = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
-            for field in capabilities.force_fields:
-                # Unknown descriptor support still needs a publisher ready
-                # when discovery finishes. Firmware degradation keeps it alive.
-                if field.query_channel is None:
-                    continue
-                field_publisher = node.create_lifecycle_publisher(
-                    HandForceField,
-                    f"~/state/force_{field.name}",
-                    STATE_QOS,
-                    event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                )
-                force_field_publishers[field.name] = field_publisher
-                lifecycle_publishers.append(field_publisher)
-            force_publisher = None
-            tactile_publisher = None
-            tactile_sensor_publisher = None
-            force_resultant_publisher = None
-            if force_capability is not None:
-                projection = force_capability.payload_projection
-                if projection is SampleProjection.TACTILE_DESCRIPTOR:
-                    tactile_sensor_publisher = node.create_lifecycle_publisher(
-                        HandTactileSensorState,
-                        "~/state/tactile_sensors",
-                        STATE_QOS,
-                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                    )
-                    lifecycle_publishers.append(tactile_sensor_publisher)
-                    force_resultant_publisher = node.create_lifecycle_publisher(
-                        HandNormalForceResultant,
-                        "~/state/normal_force_resultant",
-                        STATE_QOS,
-                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                    )
-                    lifecycle_publishers.append(force_resultant_publisher)
-                elif projection is SampleProjection.RAW_VECTOR:
-                    force_publisher = node.create_lifecycle_publisher(
-                        HandTelemetry,
-                        "~/state/force",
-                        STATE_QOS,
-                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                    )
-                    lifecycle_publishers.append(force_publisher)
-                elif projection is SampleProjection.TACTILE_MATRIX:
-                    tactile_publisher = node.create_lifecycle_publisher(
-                        HandTactileState,
-                        "~/state/tactile",
-                        STATE_QOS,
-                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                    )
-                    lifecycle_publishers.append(tactile_publisher)
             stall_publisher = None
             if capabilities.stall_protection is not None:
                 stall_publisher = node.create_lifecycle_publisher(
                     HandStallProtectionState,
                     "~/state/stall_protection",
-                    STATE_QOS,
+                    METADATA_QOS,
                     event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
                 )
                 lifecycle_publishers.append(stall_publisher)
-            fault_capability = capabilities.telemetry_channel(TelemetrySemantic.FAULTS)
-            fault_status_publisher = None
-            # The profile declares whether its samples carry decoded statuses.
-            # Do not infer this from ``raw_encoding``: that describes the wire
-            # layout, which is independent of what the SDK decodes.
-            if fault_capability is not None and fault_capability.decoded_statuses:
-                fault_status_publisher = node.create_lifecycle_publisher(
-                    HandFaultStatusState,
-                    "~/state/fault_statuses",
-                    STATE_QOS,
-                    event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-                )
-                lifecycle_publishers.append(fault_status_publisher)
         except Exception:
             self.destroy()
             raise
@@ -214,210 +154,238 @@ class SnapshotPublisher:
         self._device_info_publisher = device_info_publisher
         self._angles_publisher = angles_publisher
         self._telemetry_publishers = telemetry_publishers
-        self._force_publisher = force_publisher
-        self._force_field_publishers = force_field_publishers
-        self._tactile_publisher = tactile_publisher
-        self._tactile_sensor_publisher = tactile_sensor_publisher
-        self._force_resultant_publisher = force_resultant_publisher
+        try:
+            self._sync_force_publishers(capabilities)
+        except Exception:
+            self.destroy()
+            raise
         self._stall_publisher = stall_publisher
-        self._fault_status_publisher = fault_status_publisher
         return self
 
-    def publish_capabilities(self, capabilities: DeviceCapabilities) -> None:
-        """Publish declared or verified capability metadata."""
-
-        with self._lock:
-            self._capabilities_publisher.publish(capabilities_to_message(capabilities))
-            self._published_capabilities = capabilities
-            self._set_conversion_capabilities(capabilities)
-
-    def publish_capabilities_if_changed(
+    def publish_description(
         self,
         capabilities: DeviceCapabilities,
-    ) -> bool:
-        """Publish runtime capability changes without producing device I/O."""
-
+        *,
+        connection_generation: int | None = None,
+    ) -> None:
+        """Publish low-rate layout before samples using that layout."""
         with self._lock:
-            if capabilities == self._published_capabilities:
+            if connection_generation is not None:
+                if connection_generation < self._generation:
+                    return
+                self._generation = connection_generation
+            self._sync_force_publishers(capabilities)
+            self._capabilities_publisher.publish(
+                device_description_to_message(
+                    capabilities, connection_generation=self._generation
+                )
+            )
+            self._published_capabilities = capabilities
+            self._published_generation = self._generation
+            self._set_conversion_capabilities(capabilities)
+
+    def publish_description_if_changed(
+        self,
+        capabilities: DeviceCapabilities,
+        *,
+        connection_generation: int | None = None,
+    ) -> bool:
+        with self._lock:
+            generation = (
+                self._generation
+                if connection_generation is None
+                else connection_generation
+            )
+            if generation < self._generation or (
+                capabilities == self._published_capabilities
+                and self._published_generation == generation
+            ):
                 return False
-            self.publish_capabilities(capabilities)
+            self.publish_description(capabilities, connection_generation=generation)
             return True
 
     def publish_snapshot(
         self,
         snapshot: HandSnapshot,
         *,
-        ros_now_ns: int,
+        ros_now_ns: int | None = None,
         angle_feedback_policy: AngleFeedbackPolicy,
+        angle_origin: DataOrigin | None = None,
+        capabilities: DeviceCapabilities | None = None,
+        clock_revision: int = 0,
     ) -> int:
-        """Publish only samples whose sequence or validity signature changed."""
-
-        if not isinstance(angle_feedback_policy, AngleFeedbackPolicy):
-            raise TypeError("angle_feedback_policy must be AngleFeedbackPolicy")
+        """Publish each acquisition once; tactile conversion follows subscriber demand."""
         with self._lock:
-            return self._publish_snapshot_locked(
-                snapshot,
-                ros_now_ns=ros_now_ns,
-                angle_feedback_policy=angle_feedback_policy,
-            )
-
-    def _publish_snapshot_locked(
-        self,
-        snapshot: HandSnapshot,
-        *,
-        ros_now_ns: int,
-        angle_feedback_policy: AngleFeedbackPolicy,
-    ) -> int:
-        """Convert and publish one snapshot while holding the publisher lock."""
-
-        publications = 0
-        angles = snapshot.angles
-        if (
-            angles is not None
-            and _angle_origin_is_publishable(angles.meta, angle_feedback_policy)
-            and self._is_changed("angles", angles.meta)
-        ):
-            update_angle_message(
-                self._angle_message,
-                angles,
-                self._conversion_capabilities,
-                ros_now_ns=ros_now_ns,
-            )
-            self._angles_publisher.publish(self._angle_message)
-            self._mark_published("angles", _metadata_signature(angles.meta))
-            publications += 1
-
-        for semantic, attribute in _SAMPLE_ATTRIBUTES.items():
-            capability = self._telemetry_capabilities.get(semantic)
-            sample = getattr(snapshot, attribute)
-            if capability is None or sample is None:
-                continue
-            if not self._is_changed(semantic.value, sample.meta):
-                continue
-            publisher = self._telemetry_publishers.get(semantic)
-            if publisher is None:
-                continue
-            publisher.publish(
-                telemetry_sample_to_message(
-                    sample,
-                    capability,
-                    ros_now_ns=ros_now_ns,
-                )
-            )
-            self._mark_published(semantic.value, _metadata_signature(sample.meta))
-            publications += 1
-            if (
-                semantic is TelemetrySemantic.FAULTS
-                and self._fault_status_publisher is not None
-            ):
-                statuses = fault_statuses_to_message(
-                    sample,
-                    capability,
-                    ros_now_ns=ros_now_ns,
-                )
-                if statuses is not None:
-                    self._fault_status_publisher.publish(statuses)
-                    publications += 1
-
-        force = snapshot.force
-        force_capability = self._force_capability
-        if force is not None:
-            for field in force.fields:
-                key = f"force_{field.name}"
-                publisher = self._force_field_publishers.get(field.name)
-                if publisher is not None and self._is_changed(key, field.meta):
-                    publisher.publish(
-                        force_field_to_message(field, ros_now_ns=ros_now_ns)
+            # Description callbacks can see reconnect before state callbacks.
+            if snapshot.connection_generation < self._generation:
+                return 0
+            session = (snapshot.connection_generation, clock_revision)
+            if session != self._session:
+                if self._session is not None and clock_revision != self._session[1]:
+                    # Reject all cached values observed across a clock-domain change.
+                    self._clock_floors = {
+                        "angles": snapshot.angles.meta.sequence
+                        if snapshot.angles
+                        else 0
+                    }
+                    self._clock_floors["joint_states"] = self._clock_floors["angles"]
+                    for semantic, attribute in _SAMPLE_ATTRIBUTES.items():
+                        sample = getattr(snapshot, attribute)
+                        self._clock_floors[semantic.value] = (
+                            0 if sample is None else sample.meta.sequence
+                        )
+                    if snapshot.force:
+                        self._clock_floors.update(
+                            {
+                                f"force_{f.name}": f.meta.sequence
+                                for f in snapshot.force.fields
+                            }
+                        )
+                    if snapshot.device_info:
+                        self._clock_floors["device_info"] = (
+                            snapshot.device_info.meta.sequence
+                        )
+                    self._clock_floors["stall"] = tuple(
+                        None
+                        if (sample := getattr(snapshot, name)) is None
+                        else sample.meta.sequence
+                        for name in _STALL_ATTRIBUTES
                     )
-                    self._mark_published(key, _metadata_signature(field.meta))
+                elif (
+                    self._session is None
+                    or snapshot.connection_generation != self._session[0]
+                ):
+                    self._clock_floors.clear()
+                self._session = session
+                self._generation = snapshot.connection_generation
+                self._published.clear()
+            if capabilities is not None:
+                self.publish_description_if_changed(capabilities)
+            generation = self._generation
+            publications = 0
+            angles = snapshot.angles
+            if angles is not None and not (
+                angle_feedback_policy is AngleFeedbackPolicy.QUERY_ONLY
+                and angle_origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
+            ):
+                if self._changed("angles", angles.meta.sequence):
+                    update_angle_message(
+                        self._angle_message,
+                        angles,
+                        self._conversion_capabilities,
+                        connection_generation=generation,
+                    )
+                    self._angles_publisher.publish(self._angle_message)
+                    self._published["angles"] = angles.meta.sequence
                     publications += 1
-
-        # Legacy projections belong to the native physical query, not the
-        # aggregate's last completed independent scalar query.
-        native_meta = None
-        if force is not None:
-            native_meta = next(
-                (
-                    field.meta
-                    for field in force.fields
-                    if field.query_channel == "force"
-                ),
-                force.meta if not force.fields else None,
+                if self._joint_states_publisher is not None and self._changed(
+                    "joint_states", angles.meta.sequence
+                ):
+                    self._joint_states_publisher.publish(self._joint_state(angles))
+                    self._published["joint_states"] = angles.meta.sequence
+                    publications += 1
+            for semantic, attribute in _SAMPLE_ATTRIBUTES.items():
+                sample = getattr(snapshot, attribute)
+                publisher = self._telemetry_publishers.get(semantic)
+                capability = self._telemetry_capabilities.get(semantic)
+                if (
+                    sample is None
+                    or publisher is None
+                    or capability is None
+                    or not self._changed(semantic.value, sample.meta.sequence)
+                ):
+                    continue
+                publisher.publish(state_telemetry_to_message(sample, capability))
+                self._published[semantic.value] = sample.meta.sequence
+                publications += 1
+            force = snapshot.force
+            if force is not None:
+                for field in force.fields:
+                    key = f"force_{field.name}"
+                    publisher = self._force_field_publishers.get(field.name)
+                    if (
+                        publisher is not None
+                        and self._changed(key, field.meta.sequence)
+                        and publisher.get_subscription_count() > 0
+                    ):
+                        publisher.publish(
+                            force_field_to_message(
+                                field,
+                                layout=self._force_layouts.get(field.name, ()),
+                                transpose=self._conversion_capabilities.model == "L20"
+                                and field.name == "fn"
+                                and self._force_shapes.get(field.name) == (12, 6),
+                            )
+                        )
+                        self._published[key] = field.meta.sequence
+                        publications += 1
+            stall_key = tuple(
+                None
+                if (sample := getattr(snapshot, attribute)) is None
+                else sample.meta.sequence
+                for attribute in _STALL_ATTRIBUTES
             )
-        if (
-            force is not None
-            and force_capability is not None
-            and native_meta is not None
-            and self._is_changed("force", native_meta)
-        ):
-            messages = force_sample_to_messages(
-                force,
-                force_capability,
-                ros_now_ns=ros_now_ns,
-            )
-            if messages.telemetry is not None and self._force_publisher is not None:
-                self._force_publisher.publish(messages.telemetry)
-                publications += 1
-            if messages.tactile is not None and self._tactile_publisher is not None:
-                self._tactile_publisher.publish(messages.tactile)
-                publications += 1
-            if (
-                messages.tactile_sensors is not None
-                and self._tactile_sensor_publisher is not None
-            ):
-                self._tactile_sensor_publisher.publish(messages.tactile_sensors)
-                publications += 1
-            if (
-                messages.force_resultant is not None
-                and self._force_resultant_publisher is not None
-            ):
-                self._force_resultant_publisher.publish(messages.force_resultant)
-                publications += 1
-            if (
-                (messages.telemetry is not None and self._force_publisher is not None)
-                or (
-                    messages.tactile is not None and self._tactile_publisher is not None
+            if self._stall_publisher is not None and self._changed("stall", stall_key):
+                message = stall_protection_to_message(
+                    snapshot,
+                    self._conversion_capabilities,
+                    connection_generation=generation,
                 )
-                or (
-                    messages.tactile_sensors is not None
-                    and self._tactile_sensor_publisher is not None
-                )
-                or (
-                    messages.force_resultant is not None
-                    and self._force_resultant_publisher is not None
-                )
-            ):
-                self._mark_published("force", _metadata_signature(native_meta))
-
-        stall_key = tuple(
-            None
-            if (sample := getattr(snapshot, attribute)) is None
-            else _metadata_signature(sample.meta)
-            for attribute in _STALL_ATTRIBUTES
-        )
-        if (
-            self._stall_publisher is not None
-            and self._conversion_capabilities.stall_protection is not None
-            and self._is_key_changed("stall_protection", stall_key)
-        ):
-            message = stall_protection_to_message(
-                snapshot,
-                self._conversion_capabilities,
-                ros_now_ns=ros_now_ns,
-            )
-            if message is not None:
-                self._stall_publisher.publish(message)
-                self._mark_published("stall_protection", stall_key)
+                if message is not None:
+                    self._stall_publisher.publish(message)
+                    self._published["stall"] = stall_key
+                    publications += 1
+            info = snapshot.device_info
+            if info is not None and self._changed("device_info", info.meta.sequence):
+                self._device_info_publisher.publish(device_info_to_message(info))
+                self._published["device_info"] = info.meta.sequence
                 publications += 1
+            return publications
 
-        info = snapshot.device_info
-        if info is not None and self._is_changed("device_info", info.meta):
-            self._device_info_publisher.publish(
-                device_info_to_message(info, ros_now_ns=ros_now_ns)
+    def _changed(self, key: str, value: object) -> bool:
+        if self._published.get(key) == value:
+            return False
+        floor = self._clock_floors.get(key)
+        if floor is None:
+            return True
+        if isinstance(value, tuple):
+            return all(
+                (new is None and old is None)
+                or (new is not None and (old is None or new > old))
+                for new, old in zip(value, floor, strict=True)
             )
-            self._mark_published("device_info", _metadata_signature(info.meta))
-            publications += 1
-        return publications
+        return value > floor
+
+    def _joint_state(self, angles):
+        from sensor_msgs.msg import JointState
+
+        # Deliberate raw-count view: no conversion, names, velocity or effort.
+        message = JointState(position=[float(value) for value in angles.raw])
+        message.header.stamp.sec = angles.meta.collected_at.sec
+        message.header.stamp.nanosec = angles.meta.collected_at.nanosec
+        return message
+
+    def faults_are_current(self, snapshot, clock_revision):
+        """Diagnostics must reject samples cached across a ROS clock change."""
+        with self._lock:
+            if snapshot is None:
+                return False
+            sample = snapshot.fault_statuses
+            session = (snapshot.connection_generation, clock_revision)
+            if session != self._fault_session:
+                self._fault_clock_floor = (
+                    sample.meta.sequence
+                    if sample is not None
+                    and self._fault_session[0] in (None, session[0])
+                    and self._fault_session[1] != clock_revision
+                    else 0
+                )
+                self._fault_session = session
+            return sample is not None and sample.meta.sequence > self._fault_clock_floor
+
+    @property
+    def connection_generation(self) -> int:
+        return self._generation
 
     def reset(self) -> None:
         """Force the current cache to be emitted after the next activation."""
@@ -440,14 +408,43 @@ class SnapshotPublisher:
             self._published.clear()
             self._published_capabilities = None
 
-    def _is_changed(self, key: str, metadata: SampleMeta) -> bool:
-        return self._is_key_changed(key, _metadata_signature(metadata))
-
-    def _is_key_changed(self, key: str, value: object) -> bool:
-        return self._published.get(key) != value
-
-    def _mark_published(self, key: str, value: object) -> None:
-        self._published[key] = value
+    def _sync_force_publishers(self, capabilities: DeviceCapabilities) -> None:
+        """Update the actual field set under the publication/lifecycle owner lock."""
+        wanted = {
+            field.name for field in capabilities.force_fields if field.supported is True
+        }
+        info = sensor_info_from_profile(capabilities) if wanted else {}
+        self._force_layouts = {}
+        self._force_shapes = {}
+        for name in wanted:
+            sensors = [sensor for sensor in info.values() if name in sensor.fields]
+            layouts = {sensor.layout for sensor in sensors}
+            if len(layouts) != 1 or not (layout := next(iter(layouts))):
+                continue
+            self._force_layouts[name] = layout
+            self._force_shapes[name] = (len(layout), len(layout[0]))
+        for name in set(self._force_field_publishers) - wanted:
+            publisher = self._force_field_publishers[name]
+            self._node.destroy_lifecycle_publisher(publisher)
+            self._lifecycle_publishers.remove(publisher)
+            del self._force_field_publishers[name]
+            self._published.pop(f"force_{name}", None)
+        for name in (
+            field.name for field in capabilities.force_fields if field.name in wanted
+        ):
+            if name in self._force_field_publishers:
+                continue
+            publisher = self._node.create_lifecycle_publisher(
+                HandForceField,
+                f"~/state/force_{name}",
+                STATE_QOS,
+                event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
+            )
+            # Retain ownership before activation: failures still reach destroy().
+            self._lifecycle_publishers.append(publisher)
+            self._force_field_publishers[name] = publisher
+            if self._angles_publisher.is_activated:
+                publisher.on_activate(None)
 
     def _set_conversion_capabilities(
         self,
@@ -456,9 +453,8 @@ class SnapshotPublisher:
         """Cache immutable lookup tables outside the high-rate publish path."""
 
         self._conversion_capabilities = capabilities
-        if (
-            not hasattr(self, "_angle_message")
-            or tuple(self._angle_message.joint_names) != capabilities.joint_names
+        if not hasattr(self, "_angle_message") or len(self._angle_message.raw) != len(
+            capabilities.joints
         ):
             self._angle_message = make_angle_message(capabilities)
         self._telemetry_capabilities = {
@@ -466,28 +462,6 @@ class SnapshotPublisher:
             for semantic in _SAMPLE_ATTRIBUTES
             if (capability := capabilities.telemetry_channel(semantic)) is not None
         }
-        self._force_capability = capabilities.telemetry_channel(TelemetrySemantic.FORCE)
-
-
-def _metadata_signature(metadata: SampleMeta) -> tuple[object, ...]:
-    return (
-        metadata.sequence,
-        metadata.valid,
-        metadata.stale,
-        metadata.connection_generation,
-        metadata.origin,
-        metadata.within_declared_range,
-    )
-
-
-def _angle_origin_is_publishable(
-    metadata: SampleMeta,
-    policy: AngleFeedbackPolicy,
-) -> bool:
-    return not (
-        policy is AngleFeedbackPolicy.QUERY_ONLY
-        and metadata.origin is DataOrigin.DEVICE_COMMAND_FEEDBACK
-    )
 
 
 __all__ = ["SnapshotPublisher"]

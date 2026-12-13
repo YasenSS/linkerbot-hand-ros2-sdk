@@ -72,6 +72,19 @@ def test_hand_manual_keeps_original_defaults_and_lifecycle_launch(actions):
     assert node.namespace.perform(context) == ""
 
 
+@pytest.mark.parametrize("discover", ["false", "true"])
+@pytest.mark.parametrize("level", ["info", "debug"])
+def test_hand_log_level_reaches_manual_and_discovery_processes(
+    actions, discover, level
+):
+    context, nodes = _hand_launch(
+        {"discover": discover, "autostart": "false", "log_level": level}
+    )
+    node = nodes[0]
+    assert node.ros_arguments[0] == "--log-level"
+    assert node.ros_arguments[1].perform(context) == level
+
+
 def test_manual_autostart_runs_one_handshake_from_its_driver_start(monkeypatch):
     calls = []
 
@@ -192,6 +205,16 @@ def _multi(values, default):
     return context, discovery_launch.build_multi_launch(
         context, default_config=TextSubstitution(text=str(default))
     )[0]
+
+
+@pytest.mark.parametrize("discover", ["false", "true"])
+def test_multi_log_level_reaches_the_container(actions, discover):
+    context, node = _multi(
+        {"discover": discover, "log_level": "debug"},
+        PACKAGE_ROOT / "config/multi_hand.yaml",
+    )
+    assert node.ros_arguments[0] == "--log-level"
+    assert node.ros_arguments[1].perform(context) == "debug"
 
 
 def test_multi_default_uses_original_ros_parameter_file_and_preserves_yaml_autostart(

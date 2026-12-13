@@ -6,17 +6,15 @@ import pytest
 from linkerbot_hand import (
     DeviceInfo,
     HandSide,
-    TactileSensorSample,
-    TelemetrySemantic,
     VersionField,
 )
 from linkerbot_hand_ros.conversion import (
-    capabilities_to_message,
+    device_description_to_message,
     device_info_to_message,
-    force_sample_to_messages,
+    force_field_to_message,
 )
 from rclpy.serialization import deserialize_message, serialize_message
-from test_message_conversion import ROS_NOW_NS, _capabilities, _meta, _o30_force_sample
+from test_message_conversion import _capabilities, _meta
 
 
 def roundtrip(message):
@@ -49,12 +47,9 @@ def test_extended_identity_presence_values_and_version_bytes_are_preserved(prese
             capabilities.identity, **values, **versions, reported_side=reported_side
         ),
     )
-    capability_msg = roundtrip(capabilities_to_message(capabilities)).identity
-    for field, expected in {**values, **versions}.items():
-        assert getattr(capability_msg, f"has_{field}") is present
-        assert getattr(capability_msg, field) == (expected or "")
-    assert capability_msg.has_reported_side is present
-    assert capability_msg.reported_side == ("left" if present else "")
+    description = roundtrip(device_description_to_message(capabilities))
+    assert not hasattr(description, "identity")
+    assert description.model == "O30"
 
     info = DeviceInfo(
         model="O30",
@@ -65,68 +60,38 @@ def test_extended_identity_presence_values_and_version_bytes_are_preserved(prese
         product_code=None,
         sensor_variant=None,
         side=HandSide.LEFT,
-        raw_identity=b"identity",
         meta=_meta(),
         **values,
         reported_side=reported_side,
         **{
-            field: None
-            if value is None
-            else VersionField(raw=value.encode(), text=value)
+            field: None if value is None else VersionField(text=value)
             for field, value in versions.items()
         },
     )
-    info_msg = roundtrip(device_info_to_message(info, ros_now_ns=ROS_NOW_NS))
+    info_msg = roundtrip(device_info_to_message(info))
     for field, expected in values.items():
-        assert getattr(info_msg, f"has_{field}") is present
+        assert not hasattr(info_msg, f"has_{field}")
         assert getattr(info_msg, field) == (expected or "")
     for field, expected in versions.items():
         version = getattr(info_msg, field)
-        assert version.available is present
         assert version.text == (expected or "")
-        assert bytes(version.raw_bytes) == (expected.encode() if expected else b"")
-    assert info_msg.has_reported_side is present
     assert info_msg.reported_side == ("left" if present else "")
 
 
-def test_window_metadata_does_not_reshape_actual_fields_and_absence_is_explicit():
-    sample = _o30_force_sample()
+def test_window_metadata_is_low_rate_and_never_reshapes_actual_values():
+    from sample_data import build_force, o30_force
+
+    caps, sample = o30_force()
     sensors = list(sample.sensors)
     sensors[0] = replace(
         sensors[0],
-        metadata=replace(
-            sensors[0].metadata,
-            requested_rows=5,
-            requested_columns=3,
-            valid_data_position_mode=True,
-            rectangle_fill=True,
-        ),
+        metadata=replace(sensors[0].metadata, requested_rows=5, requested_columns=3),
     )
-    sensors[1] = TactileSensorSample(
-        metadata=replace(
-            sensors[1].metadata,
-            sensor_type="NO_SENSOR",
-            descriptor_text=None,
-            field_descriptors=(),
-            total_data_length=0,
-        ),
-        raw_data=b"",
-        fields=(),
-    )
-    messages = force_sample_to_messages(
-        replace(sample, sensors=tuple(sensors)),
-        _capabilities("O30").telemetry_channel(TelemetrySemantic.FORCE),
-        ros_now_ns=ROS_NOW_NS,
-    )
-    state = roundtrip(messages.tactile_sensors)
-    thumb, index = state.sensors[:2]
-    assert thumb.available and thumb.selected_sensor == 1
-    assert (thumb.maximum_rows, thumb.maximum_columns) == (10, 7)
-    assert (thumb.requested_rows, thumb.requested_columns) == (5, 3)
-    assert thumb.valid_data_position_mode and thumb.rectangle_fill
-    assert len(thumb.fields[1].values) == 70
-    assert bytes(thumb.raw_bytes) == sample.sensors[0].raw_data
-    assert not index.available and index.selected_sensor == 2
-    assert not index.raw_bytes and not index.fields
-    assert index.finger_name == "index"
-    assert messages.force_resultant is None
+    caps, sample = build_force(caps, sensors=tuple(sensors))
+    layout = roundtrip(device_description_to_message(caps)).sensors[0]
+    state = roundtrip(force_field_to_message(sample.fn))
+    assert not hasattr(layout, "maximum_rows")
+    assert len(state.sensors[0].raw) == 70
+    assert not hasattr(state.sensors[0], "raw_bytes")
+    field = next(field for field in layout.fields if field.semantic == "fn")
+    assert field.rows == field.columns == 0

@@ -1,16 +1,18 @@
 <?xml version="1.0"?>
 <package format="3">
   <name>linkerbot_hand_ros</name>
-  <version>2.0.0</version>
+  <version>3.0.0</version>
   <description>ROS 2 driver for Linkerbot dexterous hands.</description>
   <maintainer email="1849346915@qq.com">zhuzhixiang</maintainer>
   <license>MIT</license>
 
   <exec_depend>rclpy</exec_depend>
-  <exec_depend version_gte="2.0.0" version_lt="3.0.0">linkerbot_hand_msgs</exec_depend>
+  <exec_depend version_gte="3.0.0" version_lt="4.0.0">linkerbot_hand_msgs</exec_depend>
   <exec_depend>builtin_interfaces</exec_depend>
+  <exec_depend>std_msgs</exec_depend>
   <exec_depend>rcl_interfaces</exec_depend>
   <exec_depend>diagnostic_msgs</exec_depend>
+  <exec_depend>sensor_msgs</exec_depend>
   <exec_depend>lifecycle_msgs</exec_depend>
   <exec_depend>launch</exec_depend>
   <exec_depend>launch_ros</exec_depend>

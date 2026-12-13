@@ -1,6 +1,8 @@
+import time
 from copy import deepcopy
 from dataclasses import replace
 from threading import Thread
+from types import SimpleNamespace
 
 import pytest
 import rclpy
@@ -26,6 +28,35 @@ from linkerbot_hand_msgs.msg import (
 _CLIENT_ID = 17
 
 
+@pytest.mark.parametrize("unknown", [None, "none"])
+def test_unavailable_bus_error_count_is_not_interpreted_as_zero(unknown):
+    measurements = _measurements()
+    for observation in (
+        measurements.start_diagnostic,
+        measurements.measurement_end_diagnostic,
+        measurements.end_diagnostic,
+    ):
+        if unknown is None:
+            observation.values.pop("transport_bus_errors", None)
+        else:
+            observation.values["transport_bus_errors"] = unknown
+    result = evaluate_measurements(measurements)
+    assert result.passed
+    assert result.bus_error_delta is None
+
+
+@pytest.mark.parametrize(
+    "start,end,passed,delta", [(4, 4, True, 0), (4, 6, False, 2), (4, 0, False, None)]
+)
+def test_real_bus_error_increase_or_reset_is_reported(start, end, passed, delta):
+    measurements = _measurements()
+    measurements.start_diagnostic.values["transport_bus_errors"] = str(start)
+    measurements.end_diagnostic.values["transport_bus_errors"] = str(end)
+    result = evaluate_measurements(measurements)
+    assert result.passed is passed
+    assert result.bus_error_delta == delta
+
+
 @pytest.mark.parametrize("accepted", [True, False])
 def test_benchmark_configures_rates_atomically_through_namespaced_service(accepted):
     rclpy.init()
@@ -35,6 +66,7 @@ def test_benchmark_configures_rates_atomically_through_namespaced_service(accept
         "angles_hz": 50.0,
         "angle_feedback": "query_only",
         "force_hz": 10.0,
+        "diagnostics_verbose": True,
         **{
             f"force_{name}_hz": 0.0
             for name in (
@@ -50,13 +82,21 @@ def test_benchmark_configures_rates_atomically_through_namespaced_service(accept
                 "ys",
                 "zs",
                 "t",
+                "x",
+                "y",
+                "z",
             )
         },
         "publish_rate_hz": 50.0,
         "diagnostic_rate_hz": 1.0,
+        "publish_command_history": True,
     }
     initial = {
-        name: "adaptive" if isinstance(value, str) else value + 5.0
+        name: False
+        if isinstance(value, bool)
+        else "adaptive"
+        if isinstance(value, str)
+        else value + 5.0
         for name, value in expected.items()
     }
     driver.declare_parameters("", list(initial.items()))
@@ -104,17 +144,18 @@ def test_benchmark_defers_high_rate_observation_until_capability_discovery():
             subscription in node.subscriptions for subscription in client_subscriptions
         )
 
-        from linkerbot_hand import get_declared_capabilities
-        from linkerbot_hand_ros.conversion import capabilities_to_message
+        from linkerbot_hand.capabilities.registry import get_declared_capabilities
+        from linkerbot_hand_ros.conversion import device_description_to_message
 
-        node.command_client._update_capabilities(
-            capabilities_to_message(get_declared_capabilities("O6", side="right"))
+        node.command_client._update_description(
+            device_description_to_message(get_declared_capabilities("O6", side="right"))
         )
         node.start_observing()
         subscriptions = tuple(node._observation_subscriptions)
         node.start_observing()
 
-        assert len(subscriptions) == 4
+        assert len(subscriptions) == 3
+        assert len(node._field_subscriptions) == 1
         assert tuple(node._observation_subscriptions) == subscriptions
         assert all(
             subscription in node.subscriptions
@@ -138,12 +179,15 @@ def _diagnostic(
     angle_feedback=None,
     feedback_policy="query_only",
     force_completed=0,
+    angle_sequence=None,
+    force_sequence=None,
 ):
     angle_feedback = angle_completed if angle_feedback is None else angle_feedback
     return DiagnosticObservation(
         observed_at,
         {
             "connection_generation": generation,
+            "connected": "true",
             "pending_commands": str(pending),
             "consecutive_errors": str(consecutive_errors),
             "transport_dropped_frames": "0",
@@ -156,17 +200,21 @@ def _diagnostic(
             "channel_angles_feedback_samples": str(angle_feedback),
             "channel_angles_feedback_policy": feedback_policy,
             "channel_force_completed_reads": str(force_completed),
+            "channel_angles_sequence": str(
+                angle_completed if angle_sequence is None else angle_sequence
+            ),
+            "channel_force_sequence": str(
+                force_completed if force_sequence is None else force_sequence
+            ),
         },
     )
 
 
-def _state_events(channel, *, cache_updates, publications):
+def _state_events(channel, *, publications):
     return tuple(
         StateEvent(
             channel,
             index * 10 / publications,
-            round(index * cache_updates / publications),
-            1,
             True,
             False,
         )
@@ -208,15 +256,15 @@ def _measurements(
     states = list(
         _state_events(
             "angles",
-            cache_updates=angle_sequence,
             publications=angle_publications,
         )
     )
     if tactile:
-        states.extend(_state_events("tactile", cache_updates=300, publications=300))
+        states.extend(_state_events("tactile", publications=300))
     end_diagnostic = _diagnostic(
         10,
         angle_completed=angle_reads,
+        angle_sequence=angle_sequence,
         angle_command_feedback=angle_command_feedback,
         angle_feedback=(angle_reads if angle_feedback is None else angle_feedback),
         feedback_policy=feedback_policy,
@@ -232,6 +280,7 @@ def _measurements(
         sent_at=sent,
         state_events=tuple(states),
         command_events=commands,
+        diagnostic_period_s=10.0,
         start_diagnostic=_diagnostic(0, feedback_policy=feedback_policy),
         measurement_end_diagnostic=end_diagnostic,
         end_diagnostic=end_diagnostic,
@@ -529,7 +578,6 @@ def test_status_callback_uses_full_history_and_ignores_foreign_client():
 def test_generation_change_and_health_timeout_fail_the_candidate():
     measurements = _measurements()
     states = list(measurements.state_events)
-    states[-1] = replace(states[-1], generation=2)
     measurement_end = _diagnostic(
         10,
         generation="2",
@@ -554,16 +602,14 @@ def test_generation_change_and_health_timeout_fail_the_candidate():
 
     assert not result.passed
     assert any("连接代次" in reason for reason in result.reasons)
-    assert any("角度事务超时" in reason for reason in result.reasons)
+    assert any("channel_angles_timeouts" in reason for reason in result.reasons)
 
 
-def test_invalid_sample_still_exposes_connection_generation_change():
+def test_intermediate_reconnect_cannot_be_hidden_by_matching_endpoints():
     measurements = _measurements()
-    states = list(measurements.state_events)
-    states.append(replace(states[-1], generation=2, valid=False))
-
-    result = evaluate_measurements(replace(measurements, state_events=tuple(states)))
-
+    result = evaluate_measurements(
+        replace(measurements, diagnostics=(_diagnostic(5, generation="2"),))
+    )
     assert not result.passed
     assert any("连接代次" in reason for reason in result.reasons)
 
@@ -581,3 +627,427 @@ def test_nonzero_consecutive_error_gauge_fails_even_when_start_was_higher():
 
     assert not result.passed
     assert any("连续 SDK 错误当前为 1" in reason for reason in result.reasons)
+
+
+@pytest.mark.parametrize("key", ["channel_angles_sequence", "channel_force_sequence"])
+def test_missing_sdk_counter_is_unavailable_instead_of_ros_reception_fallback(key):
+    measurements = _measurements(tactile=True)
+    measurements.measurement_end_diagnostic.values.pop(key)
+    result = evaluate_measurements(measurements)
+    assert not result.passed
+    assert (
+        result.angle_cache_update_hz
+        if key == "channel_angles_sequence"
+        else result.tactile_cache_update_hz
+    ) is None
+    assert result.angle_ros_publish_hz == 50
+    assert result.tactile_ros_publish_hz == 30
+
+
+def test_intermediate_counter_reset_invalidates_round_even_after_catchup():
+    measurements = _measurements()
+    result = evaluate_measurements(
+        replace(
+            measurements,
+            diagnostics=(
+                _diagnostic(3, angle_completed=200, angle_sequence=200),
+                _diagnostic(4, angle_completed=1, angle_sequence=1),
+            ),
+        )
+    )
+    assert not result.passed
+    assert any("重置" in reason for reason in result.reasons)
+    assert result.angle_cache_update_hz is None
+
+
+def test_one_hz_angles_and_one_hz_tactile_are_not_added_together():
+    measurements = _measurements(tactile=True)
+    end = _diagnostic(10, angle_completed=10, angle_sequence=10, force_completed=10)
+    states = (
+        *_state_events("angles", publications=10),
+        *_state_events("tactile", publications=10),
+    )
+    result = evaluate_measurements(
+        replace(
+            measurements,
+            state_events=states,
+            measurement_end_diagnostic=end,
+            end_diagnostic=end,
+        )
+    )
+    assert result.angle_cache_update_hz == result.tactile_cache_update_hz == 1
+    assert result.angle_ros_publish_hz == result.tactile_ros_publish_hz == 1
+
+
+def test_drain_state_events_do_not_inflate_ros_reception_rate():
+    measurements = _measurements()
+    extra = (StateEvent("angles", 10.001, True, False),) * 100
+    result = evaluate_measurements(
+        replace(measurements, state_events=(*measurements.state_events, *extra))
+    )
+    assert result.passed and result.angle_ros_publish_hz == 50
+
+
+@pytest.mark.parametrize("generation", [None, "2"])
+def test_counter_rates_are_unavailable_when_generation_is_missing_or_changes(
+    generation,
+):
+    measurements = _measurements()
+    if generation is None:
+        measurements.measurement_end_diagnostic.values.pop("connection_generation")
+    else:
+        measurements.measurement_end_diagnostic.values["connection_generation"] = (
+            generation
+        )
+    result = evaluate_measurements(measurements)
+    assert not result.passed
+    assert result.angle_cache_update_hz is None
+    assert result.angle_feedback_hz is None
+
+
+def test_short_burst_does_not_hide_a_long_gap_in_ros_reception():
+    measurements = _measurements()
+    events = tuple(StateEvent("angles", i / 5000, True, False) for i in range(50))
+    result = evaluate_measurements(replace(measurements, state_events=events))
+    assert not result.passed
+    assert result.angle_cache_update_hz == 50
+    assert result.angle_ros_publish_hz == 5
+
+
+def _one_hz_diagnostics():
+    measurements = _measurements()
+    return replace(
+        measurements,
+        diagnostic_period_s=1.0,
+        diagnostics=tuple(
+            _diagnostic(second, angle_completed=50 * second) for second in range(1, 10)
+        ),
+    )
+
+
+def test_continuous_one_hz_diagnostics_cover_the_measurement_window():
+    result = evaluate_measurements(_one_hz_diagnostics())
+    assert result.passed
+    assert result.angle_cache_update_hz == 50
+
+
+@pytest.mark.parametrize("at", [4.0, 10.5])
+@pytest.mark.parametrize(
+    "failure", ["disconnected", "reconnecting", "missing_connected"]
+)
+def test_transient_connection_failures_cannot_pass_even_after_recovery(at, failure):
+    measurements = _one_hz_diagnostics()
+    bad = _diagnostic(at, angle_completed=min(500, int(50 * at)))
+    if failure == "disconnected":
+        bad.values["connected"] = "false"
+    elif failure == "reconnecting":
+        bad.values["connection_state"] = "reconnecting"
+    else:
+        bad.values.pop("connected")
+    result = evaluate_measurements(
+        replace(
+            measurements,
+            diagnostics=(*measurements.diagnostics, bad),
+            end_diagnostic=_diagnostic(11, angle_completed=500),
+        )
+    )
+    assert not result.passed and result.interrupted
+    assert any("连接" in reason for reason in result.reasons)
+
+
+def test_fast_measurements_cannot_pass_an_incomplete_requested_window():
+    result = evaluate_measurements(replace(_measurements(), requested_duration_s=20.0))
+    assert not result.passed and result.interrupted
+    assert any("窗口未完成" in reason for reason in result.reasons)
+
+
+@pytest.mark.parametrize("duration", [0, -1, float("nan"), float("inf")])
+def test_invalid_requested_window_duration_is_rejected(duration):
+    with pytest.raises(ValueError, match="requested_duration_s"):
+        evaluate_measurements(replace(_measurements(), requested_duration_s=duration))
+
+
+class _OfflineWindow:
+    clear_observations = FrequencyBenchmarkNode.clear_observations
+    latest_diagnostic = FrequencyBenchmarkNode.latest_diagnostic
+
+    def __init__(self, failure):
+        self.now = 100.0
+        self.origin = None
+        self.failure = failure
+        self.failed_at = None
+        self.sent = 0
+        self.last_sent_at = None
+        self.state_events = []
+        self.command_events = []
+        self.diagnostic_observations = [_diagnostic(99)]
+        self.command_client = SimpleNamespace(
+            client_id=_CLIENT_ID, set_percent_angles=self.send
+        )
+
+    def send(self, values):
+        self.sent += 1
+        self.last_sent_at = self.now
+        self.state_events.append(StateEvent("angles", self.now, True, False))
+        self.command_events.extend(
+            CommandEvent(
+                self.now,
+                _CLIENT_ID,
+                self.sent,
+                self.now,
+                self.now,
+                self.now,
+                stage,
+                HandCommandStatus.ACK_UNSUPPORTED,
+            )
+            for stage in (
+                HandCommandStatus.STAGE_ACCEPTED,
+                HandCommandStatus.STAGE_DISPATCHED,
+            )
+        )
+        return SimpleNamespace(user_sequence=self.sent)
+
+    def spin(self, node, timeout_sec):
+        self.now += max(0.0001, timeout_sec)
+        if self.origin is None:
+            self.origin = self.now
+            self.diagnostic_observations.append(_diagnostic(self.now))
+            return
+        failed = self.failure is not None and self.now - self.origin >= 5
+        if self.now - self.latest_diagnostic.observed_at >= 1 or (
+            failed and self.failed_at is None
+        ):
+            diagnostic = _diagnostic(self.now, angle_completed=self.sent)
+            if failed:
+                self.failed_at = self.failed_at or self.now
+                if self.failure == "disconnected":
+                    diagnostic.values["connected"] = "false"
+                elif self.failure == "reconnecting":
+                    diagnostic.values["connection_state"] = "reconnecting"
+                elif self.failure == "generation":
+                    diagnostic.values["connection_generation"] = "2"
+            self.diagnostic_observations.append(diagnostic)
+
+
+@pytest.mark.parametrize(
+    "failure", [None, "disconnected", "reconnecting", "generation", "shutdown"]
+)
+def test_real_window_requires_full_duration_and_releases_events(failure, monkeypatch):
+    from linkerbot_hand_ros.examples import frequency_benchmark as benchmark
+
+    node = _OfflineWindow(failure)
+    monkeypatch.setattr(benchmark, "time", SimpleNamespace(monotonic=lambda: node.now))
+    monkeypatch.setattr(benchmark.rclpy, "spin_once", node.spin)
+    monkeypatch.setattr(
+        benchmark.rclpy,
+        "ok",
+        lambda: (
+            failure != "shutdown" or node.origin is None or node.now - node.origin < 5
+        ),
+    )
+    parsed = SimpleNamespace(
+        startup_timeout=2.0,
+        duration=20.0,
+        drain_time=1.0,
+        tactile_hz=0.0,
+        angle_feedback="query_only",
+        diagnostic_hz=1.0,
+        minimum_ratio=0.9,
+        angle_amplitude=0.0,
+    )
+    result = benchmark._run_window(node, parsed, 50.0, (50.0,) * 6)
+    assert result.passed is (failure is None)
+    assert result.interrupted is (failure is not None)
+    assert not node.state_events and not node.command_events
+    assert len(node.diagnostic_observations) == 1
+    if failure is not None:
+        assert node.last_sent_at - node.origin < 5.01
+        if failure != "shutdown":
+            assert node.last_sent_at < node.failed_at
+
+
+def test_window_releases_events_when_evaluation_raises(monkeypatch):
+    from linkerbot_hand_ros.examples import frequency_benchmark as benchmark
+
+    node = _OfflineWindow(None)
+    monkeypatch.setattr(benchmark, "time", SimpleNamespace(monotonic=lambda: node.now))
+    monkeypatch.setattr(benchmark.rclpy, "spin_once", node.spin)
+    monkeypatch.setattr(benchmark.rclpy, "ok", lambda: True)
+
+    def fail(*args, **kwargs):
+        raise ValueError("evaluation failed")
+
+    monkeypatch.setattr(benchmark, "evaluate_measurements", fail)
+    parsed = SimpleNamespace(
+        startup_timeout=2.0,
+        duration=1.0,
+        drain_time=1.0,
+        tactile_hz=0.0,
+        angle_feedback="query_only",
+        diagnostic_hz=1.0,
+        minimum_ratio=0.9,
+        angle_amplitude=0.0,
+    )
+    with pytest.raises(ValueError, match="evaluation failed"):
+        benchmark._run_window(node, parsed, 50.0, (50.0,) * 6)
+    assert not node.state_events and not node.command_events
+    assert len(node.diagnostic_observations) == 1
+
+
+def test_repeated_windows_release_events_and_keep_a_fresh_counter_baseline(monkeypatch):
+    from linkerbot_hand_ros.examples import frequency_benchmark as benchmark
+
+    node = _OfflineWindow(None)
+    monkeypatch.setattr(benchmark, "time", SimpleNamespace(monotonic=lambda: node.now))
+    monkeypatch.setattr(benchmark.rclpy, "spin_once", node.spin)
+    monkeypatch.setattr(benchmark.rclpy, "ok", lambda: True)
+    parsed = SimpleNamespace(
+        startup_timeout=2.0,
+        duration=20.0,
+        drain_time=1.0,
+        tactile_hz=0.0,
+        angle_feedback="query_only",
+        diagnostic_hz=1.0,
+        minimum_ratio=0.9,
+        angle_amplitude=0.0,
+    )
+    baselines = []
+    for _ in range(3):
+        result = benchmark._run_window(node, parsed, 50.0, (50.0,) * 6)
+        assert result.passed
+        assert not node.state_events and not node.command_events
+        assert len(node.diagnostic_observations) == 1
+        baselines.append(node.latest_diagnostic.integer("channel_angles_sequence"))
+    assert baselines[0] < baselines[1] < baselines[2]
+
+
+def test_interrupted_window_aborts_remaining_candidates_without_matching_reason_text(
+    monkeypatch,
+):
+    from linkerbot_hand_ros.examples import frequency_benchmark as benchmark
+
+    parsed = benchmark._parse_args(
+        [
+            "--angle-rates",
+            "50",
+            "100",
+            "--no-configure-driver",
+            "--continue-after-failure",
+        ]
+    )
+    node = SimpleNamespace(
+        start_observing=lambda: None,
+        command_client=SimpleNamespace(model="O6", joint_names=("joint",) * 6),
+        get_logger=lambda: SimpleNamespace(info=lambda message: None),
+    )
+    calls = []
+    result = replace(
+        evaluate_measurements(_measurements()),
+        passed=False,
+        interrupted=True,
+        reasons=("test was interrupted",),
+    )
+
+    def window(node, parsed, rate, baseline):
+        calls.append(rate)
+        return result
+
+    monkeypatch.setattr(benchmark, "spin_until_ready", lambda *args: True)
+    monkeypatch.setattr(benchmark, "_spin_until", lambda *args: True)
+    monkeypatch.setattr(benchmark, "_resolve_angle_target", lambda *args: (50.0,) * 6)
+    monkeypatch.setattr(benchmark, "_warm_up", lambda *args, **kwargs: None)
+    monkeypatch.setattr(benchmark, "_log_result", lambda *args: None)
+    monkeypatch.setattr(benchmark, "_run_window", window)
+    node.state_events = []
+    with pytest.raises(RuntimeError, match="中止剩余频率"):
+        benchmark._run(parsed, node)
+    assert calls == [50.0]
+
+
+@pytest.mark.parametrize("failure", ["old_start", "future_start", "early_end", "gap"])
+def test_diagnostic_coverage_failure_cannot_pass_with_fast_burst_or_late_drain(failure):
+    measurements = _one_hz_diagnostics()
+    if failure == "old_start":
+        measurements = replace(measurements, start_diagnostic=_diagnostic(-5))
+    elif failure == "future_start":
+        measurements = replace(measurements, start_diagnostic=_diagnostic(0.1))
+    elif failure == "early_end":
+        measurements = replace(
+            measurements,
+            start_diagnostic=_diagnostic(-1),
+            measurement_end_diagnostic=_diagnostic(0.1, angle_completed=55),
+            end_diagnostic=_diagnostic(11, angle_completed=55),
+            diagnostics=(),
+        )
+    else:
+        measurements = replace(
+            measurements,
+            diagnostics=tuple(
+                item
+                for item in measurements.diagnostics
+                if item.observed_at in (1, 2, 8, 9)
+            ),
+        )
+    result = evaluate_measurements(measurements)
+    assert not result.passed
+    assert result.angle_cache_update_hz is None
+    assert result.angle_feedback_hz is None
+    assert any("health diagnostics" in reason for reason in result.reasons)
+
+
+@pytest.mark.parametrize("period", [0, -1, float("nan"), float("inf")])
+def test_invalid_diagnostic_period_is_rejected(period):
+    with pytest.raises(ValueError, match="diagnostic_period_s"):
+        evaluate_measurements(replace(_measurements(), diagnostic_period_s=period))
+
+
+@pytest.mark.parametrize("fresh", [False, True])
+def test_window_requires_a_new_diagnostic_before_sending(fresh, monkeypatch):
+    from types import SimpleNamespace
+
+    from linkerbot_hand_ros.examples import frequency_benchmark as benchmark
+
+    rclpy.init()
+    node = FrequencyBenchmarkNode("/baseline_test")
+    timer = None
+    sent = []
+    previous = _diagnostic(time.monotonic() - 5)
+    node.diagnostic_observations.append(previous)
+    monkeypatch.setattr(
+        node.command_client,
+        "set_percent_angles",
+        lambda values: sent.append(values) or SimpleNamespace(user_sequence=len(sent)),
+    )
+    monkeypatch.setattr(benchmark, "evaluate_measurements", lambda m, **kw: m)
+    if fresh:
+        timer = node.create_timer(
+            0.005,
+            lambda: node.diagnostic_observations.append(_diagnostic(time.monotonic())),
+        )
+    parsed = SimpleNamespace(
+        startup_timeout=0.1,
+        duration=0.03,
+        drain_time=0.01,
+        tactile_hz=0,
+        angle_feedback="query_only",
+        minimum_ratio=0.9,
+        diagnostic_hz=200.0,
+        angle_amplitude=0.0,
+    )
+    try:
+        if fresh:
+            result = benchmark._run_window(node, parsed, 50.0, (50.0,) * 6)
+            assert result.start_diagnostic is not previous
+            assert result.start_diagnostic.observed_at <= result.started_at
+            assert result.diagnostic_period_s == 0.005
+            assert sent
+        else:
+            with pytest.raises(RuntimeError, match="新的 health diagnostics"):
+                benchmark._run_window(node, parsed, 50.0, (50.0,) * 6)
+            assert not sent
+    finally:
+        if timer is not None:
+            node.destroy_timer(timer)
+        node.destroy_benchmark()
+        node.destroy_node()
+        rclpy.try_shutdown()

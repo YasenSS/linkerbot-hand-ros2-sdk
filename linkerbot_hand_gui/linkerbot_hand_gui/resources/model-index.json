@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/linker-bot/linker-sim-assets",
-  "revision": "d0224b8da58802fe7cb2e35dcc9771693c4543b6",
+  "revision": "hand-models-20261207-27d7d5b7a1d5",
   "source_directory": "src/linker_robot_assets/assets/components/hands",
   "models": {
     "l6": {
@@ -18,6 +18,10 @@
     "l30": {
       "left": "linkerhand_l30/variants/left/hand.urdf",
       "right": "linkerhand_l30/variants/right/hand.urdf"
+    },
+    "o30": {
+      "left": "linkerhand_o30/variants/left/hand.urdf",
+      "right": "linkerhand_o30/variants/right/hand.urdf"
     }
   },
   "files": {
@@ -700,6 +704,188 @@
     "linkerhand_o6/meshes/visual/rh_thumb_metacarpals_vis.glb": {
       "sha256": "c3124987c9321711c9f18758dda363a7cb1698a84da62e8dbe84b620ad361cce",
       "bytes": 547256
+    },
+    "linkerhand_o30/variants/left/hand.urdf": {
+      "sha256": "e826f4bd536ae9b0d79d08594b36d226f2d729b9f4dcedc75f78dd5b880c8d6f",
+      "bytes": 21364
+    },
+    "linkerhand_o30/variants/left/meshes/hand_base_link.STL": {
+      "sha256": "6a3e8ad207c7a8030e93059be0b1ebfd748c83454bbe6947a5ab00d3b47a4f6e",
+      "bytes": 1138484
+    },
+    "linkerhand_o30/variants/left/meshes/index_distal.STL": {
+      "sha256": "18ea6ca467aabc0638d80a0c51800988b17cfe412fa744e4650516de4649f4b6",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/left/meshes/index_metacarplas.STL": {
+      "sha256": "fe82f68a02365e1bc418f49d5bbc1c1a3ddeabed3dc3341dbce1f65d6f685567",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/left/meshes/index_middle.STL": {
+      "sha256": "f398398d9fa6a458ab0d05c535b4397076d7c276fe5b442d606395c1ad4a389d",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/left/meshes/index_proximal.STL": {
+      "sha256": "55f05fc0fb7c94c90c72e6187a806c86779212d3178c092874a8683430570b16",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/left/meshes/middle_distal.STL": {
+      "sha256": "18ea6ca467aabc0638d80a0c51800988b17cfe412fa744e4650516de4649f4b6",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/left/meshes/middle_metacarplas.STL": {
+      "sha256": "fe82f68a02365e1bc418f49d5bbc1c1a3ddeabed3dc3341dbce1f65d6f685567",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/left/meshes/middle_middle.STL": {
+      "sha256": "f398398d9fa6a458ab0d05c535b4397076d7c276fe5b442d606395c1ad4a389d",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/left/meshes/middle_proximal.STL": {
+      "sha256": "55f05fc0fb7c94c90c72e6187a806c86779212d3178c092874a8683430570b16",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/left/meshes/pinky_distal.STL": {
+      "sha256": "18ea6ca467aabc0638d80a0c51800988b17cfe412fa744e4650516de4649f4b6",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/left/meshes/pinky_metacarplas.STL": {
+      "sha256": "fe82f68a02365e1bc418f49d5bbc1c1a3ddeabed3dc3341dbce1f65d6f685567",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/left/meshes/pinky_middle.STL": {
+      "sha256": "f398398d9fa6a458ab0d05c535b4397076d7c276fe5b442d606395c1ad4a389d",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/left/meshes/pinky_proximal.STL": {
+      "sha256": "55f05fc0fb7c94c90c72e6187a806c86779212d3178c092874a8683430570b16",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/left/meshes/ring_distal.STL": {
+      "sha256": "18ea6ca467aabc0638d80a0c51800988b17cfe412fa744e4650516de4649f4b6",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/left/meshes/ring_metacarplas.STL": {
+      "sha256": "fe82f68a02365e1bc418f49d5bbc1c1a3ddeabed3dc3341dbce1f65d6f685567",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/left/meshes/ring_middle.STL": {
+      "sha256": "f398398d9fa6a458ab0d05c535b4397076d7c276fe5b442d606395c1ad4a389d",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/left/meshes/ring_proximal.STL": {
+      "sha256": "55f05fc0fb7c94c90c72e6187a806c86779212d3178c092874a8683430570b16",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/left/meshes/thumb_distal.STL": {
+      "sha256": "398885f2531638521d01c01990eac1fa5c61e5f47e13455e4f77904fe056912a",
+      "bytes": 914234
+    },
+    "linkerhand_o30/variants/left/meshes/thumb_metacarpals_base1.STL": {
+      "sha256": "a49848b43bd74f8371225711fd1709dd4dcf21102fc02eb13cedda8baf412dcc",
+      "bytes": 599584
+    },
+    "linkerhand_o30/variants/left/meshes/thumb_metacarpals_base2.STL": {
+      "sha256": "6089d003a0884281049ab2565ba33aefc1621bc8719431abcd3eb9ceb1436087",
+      "bytes": 475684
+    },
+    "linkerhand_o30/variants/left/meshes/thumb_proximal.STL": {
+      "sha256": "3367ff1b3f4f2f17c523d9abec1aa713c6a10a36f1c74dcc50be4b1beeee5d52",
+      "bytes": 772084
+    },
+    "linkerhand_o30/variants/right/hand.urdf": {
+      "sha256": "d3edad91c40cd2a52b116dca7bac7580a374d31d078a49b1c192e7747a83d865",
+      "bytes": 21974
+    },
+    "linkerhand_o30/variants/right/meshes/hand_base_link.STL": {
+      "sha256": "780f1cd73ad4bbb09864e14002846fa194227ce5b7df3c6b47d497ae03c5706f",
+      "bytes": 1138484
+    },
+    "linkerhand_o30/variants/right/meshes/index_distal.STL": {
+      "sha256": "70901606c67cf8ff21c680f856c417003ea0be0177276c0145cab348b9e52cb7",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/right/meshes/index_metacarplas.STL": {
+      "sha256": "bdd9a5a5b5910c7cde94e782eda6563f1c531255a25dd6e07581947b7d169bc6",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/right/meshes/index_middle.STL": {
+      "sha256": "56d9070e422704168898438e0461f771cddbee72b21fbe605c4481d2f776799a",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/right/meshes/index_proximal.STL": {
+      "sha256": "39449ad882a463a9984044eefff1b04b5d52e3f3cf1a0e1e164bd11f27c9acc6",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/right/meshes/middle_distal.STL": {
+      "sha256": "70901606c67cf8ff21c680f856c417003ea0be0177276c0145cab348b9e52cb7",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/right/meshes/middle_metacarplas.STL": {
+      "sha256": "bdd9a5a5b5910c7cde94e782eda6563f1c531255a25dd6e07581947b7d169bc6",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/right/meshes/middle_middle.STL": {
+      "sha256": "56d9070e422704168898438e0461f771cddbee72b21fbe605c4481d2f776799a",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/right/meshes/middle_proximal.STL": {
+      "sha256": "39449ad882a463a9984044eefff1b04b5d52e3f3cf1a0e1e164bd11f27c9acc6",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/right/meshes/pinky_distal.STL": {
+      "sha256": "70901606c67cf8ff21c680f856c417003ea0be0177276c0145cab348b9e52cb7",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/right/meshes/pinky_metacarplas.STL": {
+      "sha256": "bdd9a5a5b5910c7cde94e782eda6563f1c531255a25dd6e07581947b7d169bc6",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/right/meshes/pinky_middle.STL": {
+      "sha256": "56d9070e422704168898438e0461f771cddbee72b21fbe605c4481d2f776799a",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/right/meshes/pinky_proximal.STL": {
+      "sha256": "39449ad882a463a9984044eefff1b04b5d52e3f3cf1a0e1e164bd11f27c9acc6",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/right/meshes/ring_distal.STL": {
+      "sha256": "70901606c67cf8ff21c680f856c417003ea0be0177276c0145cab348b9e52cb7",
+      "bytes": 728684
+    },
+    "linkerhand_o30/variants/right/meshes/ring_metacarplas.STL": {
+      "sha256": "bdd9a5a5b5910c7cde94e782eda6563f1c531255a25dd6e07581947b7d169bc6",
+      "bytes": 576184
+    },
+    "linkerhand_o30/variants/right/meshes/ring_middle.STL": {
+      "sha256": "56d9070e422704168898438e0461f771cddbee72b21fbe605c4481d2f776799a",
+      "bytes": 1082984
+    },
+    "linkerhand_o30/variants/right/meshes/ring_proximal.STL": {
+      "sha256": "39449ad882a463a9984044eefff1b04b5d52e3f3cf1a0e1e164bd11f27c9acc6",
+      "bytes": 1170484
+    },
+    "linkerhand_o30/variants/right/meshes/thumb_distal.STL": {
+      "sha256": "bcbabaf0ae4de01a77fe1c9adaac08977af26f49a5f413f06b200e6cff7cf6bb",
+      "bytes": 914234
+    },
+    "linkerhand_o30/variants/right/meshes/thumb_metacarpals_base1.STL": {
+      "sha256": "ca8a014e672553664fab35147332bf8ce2597073c0cd50dd07a3be450598f5ec",
+      "bytes": 599584
+    },
+    "linkerhand_o30/variants/right/meshes/thumb_metacarpals_base2.STL": {
+      "sha256": "0253150fd317ef71f3ccf752fd7901a7ef62b5defd1e038902dd87670872d4e4",
+      "bytes": 475684
+    },
+    "linkerhand_o30/variants/right/meshes/thumb_proximal.STL": {
+      "sha256": "23534379780ccfc06abb0e7ea3ef77733fc529b1851a8d58e461e58ecf3b546d",
+      "bytes": 772084
+    }
+  },
+  "model_sources": {
+    "o30": {
+      "label": "urdf-O30V3.4通用-44后",
+      "url": "https://doc.linkerhub.work/linker-dashboard/hand-models/o30-v3.4-after44-5d61027c8c1f/o30-urdf-v3.4-after44.zip"
     }
   }
 }

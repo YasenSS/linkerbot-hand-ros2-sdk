@@ -1,9 +1,11 @@
 # Read endpoint-selected raw telemetry according to the SDK read_mode.
 # Queryable channels read the device. Command-derived channels return the last
-# valid response/cache with its original sample metadata, without device I/O.
+# valid response/cache without device I/O.
 float64 timeout_s
 ---
 bool success
-HandTelemetry state
+std_msgs/Header header
+string unit
+float64[] raw
 string error_code
 string message

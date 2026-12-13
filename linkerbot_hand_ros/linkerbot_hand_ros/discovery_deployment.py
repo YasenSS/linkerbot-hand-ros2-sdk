@@ -10,18 +10,17 @@ from dataclasses import dataclass, fields, replace
 from pathlib import Path
 
 import yaml
-from linkerbot_hand import (
-    DeviceCapabilities,
-    HandSide,
-    TransportKind,
-    ValidationError,
-    get_declared_capabilities,
-)
+from linkerbot_hand import HandSide, TransportKind, ValidationError
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from linkerbot_hand.discovery import (
     DiscoveryAddress,
     DiscoveryCandidate,
     DiscoveryConfig,
+    DiscoveryFailure,
     DiscoveryReport,
+    MiniCANFDDiscoveryConfig,
+    NoHandFoundError,
     discover_hands,
 )
 from rclpy.exceptions import InvalidNamespaceException
@@ -33,7 +32,15 @@ from .discovery_config import (
     mapping,
     parse_discovery_config,
 )
-from .discovery_diagnostics import candidate_context, exception_details, failure_context
+from .discovery_diagnostics import (
+    candidate_context,
+    candidate_summary,
+    exception_details,
+    exception_summary,
+    failure_context,
+    failure_summary,
+    no_candidates_summary,
+)
 from .driver_config import IDENTITY_PARAMETERS, read_driver_configuration
 from .parameter_updates import PARAMETER_DEFAULTS
 
@@ -286,21 +293,61 @@ def save_deployment(path: Path, deployment: Deployment) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def _cleanup_report(report: DiscoveryReport, emit: Callable[[str], None]) -> None:
+def _optional_minicanfd_failure(
+    config: DiscoveryConfig,
+    failure: DiscoveryFailure,
+    deployment: Deployment | None,
+) -> bool:
+    return (
+        failure.backend == "minicanfd"
+        and failure.code == "library"
+        and failure.cleanup is None
+        and config.backends is None
+        and not any(name.startswith("minicanfd:") for name in config.channels or ())
+        and config.minicanfd == MiniCANFDDiscoveryConfig()
+        and not os.environ.get("LINKERBOT_CANFD_LIB")
+        and not (
+            deployment is not None
+            and any(hand.match["backend"] == "minicanfd" for hand in deployment.hands)
+        )
+    )
+
+
+def _cleanup_report(
+    report: DiscoveryReport,
+    config: DiscoveryConfig,
+    emit: Callable[[str], None],
+    debug: Callable[[str], None] | None,
+    deployment: Deployment | None,
+) -> None:
     errors = []
     for failure in report.failures:
         location = failure_context(failure)
-        emit(location)
+        if debug is not None:
+            debug(location)
+        if _optional_minicanfd_failure(config, failure, deployment):
+            if not report.verified_candidates:
+                emit(
+                    "MiniCANFD skipped: optional vendor library unavailable; "
+                    "install it only if using MiniCANFD"
+                )
+            continue
+        emit(failure_summary(failure))
         if failure.cleanup is None:
             continue
         for attempt in range(2):
             try:
                 failure.cleanup()
-                emit(f"discovery probe cleanup completed: {location}")
+                emit(f"discovery probe cleanup completed: {failure_summary(failure)}")
                 break
             except Exception as error:  # noqa: BLE001 - retain cleanup diagnostics
                 detail = f"{location}; cleanup_cause={exception_details(error)}"
-                emit(f"discovery cleanup attempt {attempt + 1} failed: {detail}")
+                emit(
+                    f"discovery cleanup attempt {attempt + 1} failed: "
+                    f"{exception_summary(error)}"
+                )
+                if debug is not None:
+                    debug(detail)
                 if attempt == 1:
                     errors.append(detail)
     if errors:
@@ -318,27 +365,29 @@ def select_hands(
     namespace_prefix: str = "",
     scan: Callable[[DiscoveryConfig], DiscoveryReport] | None = None,
     emit: Callable[[str], None] = print,
+    debug: Callable[[str], None] | None = None,
 ) -> tuple[SelectedHand, ...]:
     emit(
-        "scanning hand identities; SDK scan budget is a soft deadline; "
-        f"backends={config.backends or 'SDK platform defaults'} "
-        f"channels={config.channels or 'SDK available channels'}"
+        "scanning hand identities: "
+        f"channels={', '.join(config.channels) if config.channels else 'available'}; "
+        f"backends={', '.join(config.backends) if config.backends else 'platform defaults'}"
     )
+    if debug is not None:
+        debug("SDK scan budget is a soft deadline")
     try:
         report = (scan or discover_hands)(config)
     except Exception as error:
-        emit(f"discovery scan failed: {exception_details(error)}")
+        if debug is not None:
+            debug(f"discovery scan failed: {exception_details(error)}")
+        emit(f"discovery scan failed: {exception_summary(error)}")
         raise
     # Clear retained probe connections before selecting, saving or activating.
-    _cleanup_report(report, emit)
+    _cleanup_report(report, config, emit, debug, deployment)
     for candidate in report.candidates:
-        physical_side = candidate.reported_side or candidate.side
-        side = "unknown" if physical_side is None else physical_side.value
         problems = ", ".join(f"{p.code}: {p.message}" for p in candidate.problems)
-        emit(
-            f"{candidate.channel.name}: {candidate.model or 'unknown'}, {side}, {candidate.channel.provider} [{candidate.status.value}] {problems}".rstrip()
-            + f" ({candidate_context(candidate)})"
-        )
+        emit(candidate_summary(candidate))
+        if debug is not None:
+            debug(f"{candidate_context(candidate)} {problems}".rstrip())
     if single_namespace is not None:
         if len(report.candidates) > 1:
             emit("single-hand mode requires one target; limit the interfaces:")
@@ -350,6 +399,8 @@ def select_hands(
             emit(
                 "all verified hands: ros2 launch linkerbot_hand_ros multi_hand.launch.py discover:=true"
             )
+        if not report.candidates:
+            raise NoHandFoundError(no_candidates_summary(report))
         candidate = report.require_one()
         # SDK validates identity consistency and physical-side naming too.
         report.named_candidates()
@@ -362,7 +413,7 @@ def select_hands(
                         candidate.model,
                         candidate.side.value,
                         parameters or {},
-                        capabilities=candidate.capabilities,
+                        capabilities=_candidate_profile(candidate),
                     ),
                 ),
                 candidate,
@@ -390,7 +441,14 @@ def select_hands(
     else:
         named = report.named_candidates()
         if not named:
-            raise ValidationError("no verified hands available for multi-hand startup")
+            detail = (
+                no_candidates_summary(report)
+                if not report.candidates
+                else "responding hands have incomplete identity; resolve the reported identity problems"
+            )
+            raise ValidationError(
+                f"no verified hands available for multi-hand startup: {detail}"
+            )
         selected = tuple(
             SelectedHand(
                 HandBinding(
@@ -400,7 +458,7 @@ def select_hands(
                         candidate.model,
                         candidate.side.value,
                         parameters or {},
-                        capabilities=candidate.capabilities,
+                        capabilities=_candidate_profile(candidate),
                     ),
                 ),
                 candidate,
@@ -448,3 +506,14 @@ def deployment_from_selection(
         backends=tuple(sorted({h.candidate.channel.provider for h in selected})),
     )
     return Deployment(narrowed, tuple(h.binding for h in selected), autostart)
+
+
+def _candidate_profile(candidate):
+    return get_declared_capabilities(
+        candidate.model,
+        side=None if candidate.side.value == "not_applicable" else candidate.side,
+        protocol="hop"
+        if candidate.address.scheme in {"hop_endpoint", "o30_hop_endpoint"}
+        else "legacy",
+        transport_kind=candidate.wire_protocol,
+    )
