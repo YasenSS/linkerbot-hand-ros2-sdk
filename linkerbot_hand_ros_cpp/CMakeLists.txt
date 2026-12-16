@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(linkerbot_hand_ros_cpp VERSION 2.0.0 LANGUAGES CXX)
+project(linkerbot_hand_ros_cpp VERSION 3.0.0 LANGUAGES CXX)
 
 # Keep diagnostics local to this package; source SDKs inherit sanitizer flags.
 option(LINKERBOT_ROS_CPP_SANITIZERS "Instrument the driver and paired SDKs with ASan/UBSan" OFF)
@@ -19,8 +19,9 @@ find_package(rclcpp_lifecycle REQUIRED)
 find_package(rcl_interfaces REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(diagnostic_msgs REQUIRED)
+find_package(sensor_msgs REQUIRED)
 find_package(builtin_interfaces REQUIRED)
-find_package(linkerbot_hand_msgs REQUIRED)
+find_package(linkerbot_hand_msgs 3 REQUIRED)
 find_package(jsoncpp CONFIG REQUIRED)
 find_package(yaml-cpp REQUIRED)
 
@@ -44,7 +45,7 @@ target_include_directories(hand_driver PUBLIC
   $<INSTALL_INTERFACE:include>)
 target_link_libraries(hand_driver PUBLIC linkerbot::cpp-sdk jsoncpp_lib yaml-cpp)
 ament_target_dependencies(hand_driver PUBLIC rclcpp rclcpp_lifecycle rcl_interfaces
-  lifecycle_msgs diagnostic_msgs builtin_interfaces linkerbot_hand_msgs)
+  lifecycle_msgs diagnostic_msgs sensor_msgs builtin_interfaces linkerbot_hand_msgs)
 
 add_executable(hand_node src/main.cpp)
 target_link_libraries(hand_node PRIVATE hand_driver)

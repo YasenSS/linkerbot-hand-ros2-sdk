@@ -85,7 +85,11 @@ def test_packaged_and_explicit_multi_configs_have_identical_child_overrides(
         default = support.build_multi(context, TextSubstitution(text=str(path)))[0]
         context.launch_configurations["config"] = str(path)
         explicit = support.build_multi(context, TextSubstitution(text="unused"))[0]
+        context.launch_configurations["log_level"] = "warn"
+        custom = support.build_multi(context, TextSubstitution(text="unused"))[0]
     assert default == explicit
+    assert default["ros_arguments"] == ["--log-level", "info"]
+    assert custom["ros_arguments"] == ["--log-level", "warn"]
     values = {key: value for row in default["parameters"] for key, value in row.items()}
     devices = json.loads(values["device_parameters_json"])
     assert devices["/left"]["angles_hz"] == 25.0
@@ -118,6 +122,12 @@ def test_manual_config_rejects_normalized_namespace_and_transport_alias_duplicat
         {"mailbox_capacity": 10},
         {"route_queue_capacity": 10},
         {"recovery_timeout_s": 3.0},
+        {"protocol": "hop"},
+        {"hop_transport": "can_fd"},
+        {"hop_request_id": 1},
+        {"hop_brs": True},
+        {"o30_tactile_batch_reads": False},
+        {"force_xyz_hz": 5.0},
         {"not_a_parameter": 1},
         {"channel": "can9"},
     ],

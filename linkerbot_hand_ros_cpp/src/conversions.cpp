@@ -6,37 +6,28 @@
 #include "linkerbot/hand/identity.hpp"
 #include "linkerbot_hand_ros_cpp/driver_config.hpp"
 #include <algorithm>
-#include <array>
 #include <builtin_interfaces/msg/time.hpp>
 #include <chrono>
-#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
-#include <linkerbot_hand_msgs/msg/command_capability.hpp>
-#include <linkerbot_hand_msgs/msg/force_field_capability.hpp>
 #include <linkerbot_hand_msgs/msg/force_sensor_value.hpp>
-#include <linkerbot_hand_msgs/msg/hand_capabilities.hpp>
 #include <linkerbot_hand_msgs/msg/hand_command_status.hpp>
+#include <linkerbot_hand_msgs/msg/hand_device_description.hpp>
 #include <linkerbot_hand_msgs/msg/hand_device_info.hpp>
 #include <linkerbot_hand_msgs/msg/hand_force_field.hpp>
 #include <linkerbot_hand_msgs/msg/hand_joint_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_normal_force_resultant.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_field.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_sensor.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_sensor_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_telemetry.hpp>
-#include <linkerbot_hand_msgs/msg/identity_capability.hpp>
-#include <linkerbot_hand_msgs/msg/joint_capability.hpp>
+#include <linkerbot_hand_msgs/msg/hand_state_telemetry.hpp>
+#include <linkerbot_hand_msgs/msg/joint_control.hpp>
 #include <linkerbot_hand_msgs/msg/numeric_range.hpp>
-#include <linkerbot_hand_msgs/msg/percent_mapping.hpp>
-#include <linkerbot_hand_msgs/msg/sample_metadata.hpp>
-#include <linkerbot_hand_msgs/msg/stall_field_capability.hpp>
-#include <linkerbot_hand_msgs/msg/tactile_matrix.hpp>
-#include <linkerbot_hand_msgs/msg/telemetry_capability.hpp>
-#include <linkerbot_hand_msgs/msg/version_field.hpp>
+#include <linkerbot_hand_msgs/msg/raw_command_spec.hpp>
+#include <linkerbot_hand_msgs/msg/sensor_info.hpp>
+#include <linkerbot_hand_msgs/msg/stream_policy.hpp>
+#include <linkerbot_hand_msgs/msg/tactile_field_layout.hpp>
+#include <linkerbot_hand_msgs/msg/tactile_sensor_layout.hpp>
+#include <numeric>
 #include <optional>
 #include <rclcpp/time.hpp>
 #include <stdexcept>
@@ -46,138 +37,6 @@
 #include <vector>
 
 namespace linkerbot_hand_ros_cpp {
-    namespace {
-        template <typename T> std::vector<std::string> strings(const T &values) {
-            return std::vector<std::string>(values.begin(), values.end());
-        }
-        std::string confidence(hand::Confidence value) {
-            switch (value) {
-            case hand::Confidence::kMeasured:
-                return "measured";
-            case hand::Confidence::kDocumented:
-                return "documented";
-            case hand::Confidence::kApproximate:
-                return "approximate";
-            case hand::Confidence::kConflicting:
-                return "conflicting";
-            default:
-                return "unknown";
-            }
-        }
-        msg::NumericRange range(const hand::NumericRange &value, std::string_view unit = "") {
-            msg::NumericRange result;
-            result.minimum = value.minimum;
-            result.maximum = value.maximum;
-            result.integer_only = value.integer_only;
-            result.has_step = value.step.has_value();
-            result.step = value.step.value_or(0.0);
-            result.unit = unit;
-            return result;
-        }
-        msg::PercentMapping percent(const std::optional<hand::PercentMapping> &value) {
-            msg::PercentMapping result;
-            result.confidence = "unknown";
-            if (!value) {
-                return result;
-            }
-            result.supported = true;
-            result.raw_at_zero = value->raw_at_zero;
-            result.raw_at_hundred = value->raw_at_hundred;
-            result.zero_label = value->zero_label;
-            result.hundred_label = value->hundred_label;
-            result.confidence = confidence(value->confidence);
-            switch (value->quantization) {
-            case hand::Quantization::kFloor:
-                result.quantization = "floor";
-                break;
-            case hand::Quantization::kCeil:
-                result.quantization = "ceil";
-                break;
-            default:
-                result.quantization = "nearest_ties_away_from_zero";
-                break;
-            }
-            return result;
-        }
-        std::string read_mode(hand::ReadMode value) {
-            switch (value) {
-            case hand::ReadMode::kQuery:
-                return "query";
-            case hand::ReadMode::kReport:
-                return "report";
-            case hand::ReadMode::kQueryAndReport:
-                return "query_and_report";
-            case hand::ReadMode::kCommandCache:
-                return "command_cache";
-            case hand::ReadMode::kCommandResponse:
-                return "command_response";
-            }
-            throw std::logic_error("unknown read mode");
-        }
-        std::string operation_name(hand::DeviceOperation value) {
-            switch (value) {
-            case hand::DeviceOperation::kReadDeviceInfo:
-                return "read_device_info";
-            case hand::DeviceOperation::kClearFaults:
-                return "clear_faults";
-            case hand::DeviceOperation::kEnable:
-                return "enable";
-            case hand::DeviceOperation::kDisable:
-                return "disable";
-            case hand::DeviceOperation::kCalibrate:
-                return "calibrate";
-            case hand::DeviceOperation::kSaveParameters:
-                return "save_parameters";
-            case hand::DeviceOperation::kSaveParametersConfirmed:
-                return "save_parameters_confirmed";
-            }
-            throw std::logic_error("unknown operation");
-        }
-        std::string projection(const hand::TelemetryCapability &value) {
-            // The C++ SDK has no projection enum yet. These are adapter mappings for
-            // its typed ForceSample payloads, not invented device capability values.
-            if (value.semantic != hand::TelemetrySemantic::kForce) {
-                return "raw_vector";
-            }
-            if (value.raw_encoding == "o30_tactile_descriptor") {
-                return "tactile_descriptor";
-            }
-            if (value.shape.size() == 3) {
-                return "tactile_matrix";
-            }
-            return "raw_vector";
-        }
-        msg::IdentityCapability identity_message(const hand::DeviceCapabilities &caps,
-                                                 const std::optional<hand::DeviceIdentity> &identity) {
-            msg::IdentityCapability result;
-            result.model = model_name(caps.model);
-            result.side = side_name(caps.side);
-            result.verified = identity.has_value();
-            if (!identity) {
-                return result;
-            }
-            const auto &value = *identity;
-            auto field = [&](const char *name, const auto &source, bool &present, std::string &target) {
-                present = source.has_value();
-                if (source) {
-                    target = *source;
-                    result.supported_fields.emplace_back(name);
-                }
-            };
-            field("firmware", value.firmware_version, result.has_firmware, result.firmware);
-            field("hardware_revision", value.hardware_version, result.has_hardware_revision, result.hardware_revision);
-            field("mechanical_revision", value.mechanical_version, result.has_mechanical_revision,
-                  result.mechanical_revision);
-            field("serial_number", value.serial_number, result.has_serial_number, result.serial_number);
-            field("product_code", value.product_code, result.has_product_code, result.product_code);
-            field("protocol_name", value.protocol_name, result.has_protocol_name, result.protocol_name);
-            field("protocol_version", value.protocol_version, result.has_protocol_version, result.protocol_version);
-            field("microcontroller_uid", value.device_uid, result.has_microcontroller_uid, result.microcontroller_uid);
-            // C++ identity.side is resolved, not independent evidence of reported side.
-            return result;
-        }
-    } // namespace
-
     std::string semantic_name(hand::CommandSemantic value) {
         switch (value) {
         case hand::CommandSemantic::kAngles:
@@ -274,405 +133,6 @@ namespace linkerbot_hand_ros_cpp {
         const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(age).count();
         return rclcpp::Time(std::max<int64_t>(0, now.nanoseconds() - ns), now.get_clock_type());
     }
-    msg::SampleMetadata metadata(const hand::SampleMeta &value, const rclcpp::Time &now) {
-        msg::SampleMetadata result;
-        result.sequence = value.sequence;
-        result.valid = value.valid;
-        result.stale = value.stale;
-        result.connection_generation = value.connection_generation;
-        result.within_declared_range = value.within_declared_range;
-        if (value.collected_at && value.valid) {
-            result.collected_at = project_time(*value.collected_at, now);
-        }
-        if (value.age) {
-            result.age_s = std::max(0.0, std::chrono::duration<double>(*value.age).count());
-        } else if (value.collected_at) {
-            result.age_s = std::max(
-                0.0, std::chrono::duration<double>(std::chrono::steady_clock::now() - *value.collected_at).count());
-        }
-        if (value.origin == hand::TelemetryValueOrigin::kNone) {
-            return result;
-        }
-        // Delivery distinguishes a real write response from a locally cached
-        // target: the SDK's value-origin enum calls both configuration caches.
-        if (value.delivery == hand::TelemetryDelivery::kCommandResponse) {
-            result.origin = value.origin == hand::TelemetryValueOrigin::kDeviceMeasured
-                                ? msg::SampleMetadata::ORIGIN_DEVICE_COMMAND_FEEDBACK
-                                : msg::SampleMetadata::ORIGIN_DEVICE_CONFIG_RESPONSE;
-        } else if (value.delivery == hand::TelemetryDelivery::kCommandCache ||
-                   value.origin == hand::TelemetryValueOrigin::kCommandCache) {
-            result.origin = msg::SampleMetadata::ORIGIN_COMMAND_CACHE;
-        } else if (value.delivery == hand::TelemetryDelivery::kPeriodicReport) {
-            result.origin = msg::SampleMetadata::ORIGIN_DEVICE_REPORT;
-        } else if (value.delivery == hand::TelemetryDelivery::kQueryResponse) {
-            result.origin = value.origin == hand::TelemetryValueOrigin::kDeviceConfigured
-                                ? msg::SampleMetadata::ORIGIN_DEVICE_CONFIG_RESPONSE
-                                : msg::SampleMetadata::ORIGIN_DEVICE_RESPONSE;
-        }
-        // QueryOrReport cannot be distinguished by this SDK facade. Preserve the
-        // sample's validity/freshness, but leave wire origin NONE rather than guess.
-        return result;
-    }
-    namespace {
-        void append_joint_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            const auto *angle = caps.command(hand::CommandSemantic::kAngles);
-            const auto angle_unit = (angle != nullptr) ? angle->raw_unit.value_or("") : std::string_view("");
-            for (const auto &value : caps.joints) {
-                msg::JointCapability joint;
-                joint.index = value.index;
-                joint.name = value.name;
-                switch (value.motion_type) {
-                case hand::JointMotionType::kFlexion:
-                    joint.motion_type = "flexion";
-                    break;
-                case hand::JointMotionType::kAbduction:
-                    joint.motion_type = "abduction";
-                    break;
-                case hand::JointMotionType::kRoll:
-                    joint.motion_type = "roll";
-                    break;
-                case hand::JointMotionType::kRotation:
-                    joint.motion_type = "rotation";
-                    break;
-                case hand::JointMotionType::kWrist:
-                    joint.motion_type = "wrist";
-                    break;
-                default:
-                    joint.motion_type = "unknown";
-                }
-                joint.raw_angle_range = range(value.raw_angle_range, angle_unit);
-                joint.percent_mapping = percent(value.percent_mapping);
-                joint.physical_angle_mapping.confidence = "unknown";
-                if (value.physical_angle_mapping) {
-                    const auto &mapping = *value.physical_angle_mapping;
-                    auto &out = joint.physical_angle_mapping;
-                    out.supported = true;
-                    out.raw_at_first = mapping.raw_at_first;
-                    out.raw_at_second = mapping.raw_at_second;
-                    out.rad_at_first = mapping.radians_at_first;
-                    out.rad_at_second = mapping.radians_at_second;
-                    out.confidence = confidence(mapping.confidence);
-                }
-                joint.coupled_with = strings(value.coupled_with);
-                result.joints.push_back(std::move(joint));
-            }
-        }
-
-        void append_command_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            for (const auto &value : caps.commands) {
-                msg::CommandCapability command;
-                command.semantic = semantic_name(value.semantic);
-                command.channel_names = strings(value.channels);
-                command.raw_encoding = value.raw_encoding;
-                command.has_raw_unit = value.raw_unit.has_value();
-                command.raw_unit = value.raw_unit.value_or("");
-                command.has_raw_scale_note = value.raw_scale_note.has_value();
-                command.raw_scale_note = value.raw_scale_note.value_or("");
-                command.unit_confidence = confidence(value.unit_confidence);
-                command.ack_support = value.ack_support == hand::AckSupport::kUnsupported ? "unsupported" : "supported";
-                command.returns_current_state = value.returns_current_state;
-                for (size_t i = 0; i < value.channels.size(); ++i) {
-                    if (const auto *raw_range = value.range_for(i)) {
-                        command.raw_ranges.push_back(range(*raw_range, command.raw_unit));
-                    }
-                    command.percent_mappings.push_back(
-                        percent(i < value.percent_mappings.size() ? value.percent_mappings[i] : std::nullopt));
-                }
-                result.commands.push_back(std::move(command));
-            }
-        }
-
-        void append_telemetry_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps,
-                                           const std::optional<hand::DeviceIdentity> &identity) {
-            for (const auto &value : caps.telemetry) {
-                msg::TelemetryCapability telemetry_capability;
-                telemetry_capability.semantic = semantic_name(value.semantic);
-                telemetry_capability.channel_names = strings(value.channels);
-                for (auto dim : value.shape) {
-                    telemetry_capability.shape.push_back(dim);
-                }
-                if (value.raw_range) {
-                    for (size_t i = 0; i < value.channels.size(); ++i) {
-                        telemetry_capability.raw_ranges.push_back(range(*value.raw_range, value.raw_unit.value_or("")));
-                    }
-                }
-                telemetry_capability.raw_encoding = value.raw_encoding;
-                telemetry_capability.payload_projection = projection(value);
-                telemetry_capability.decoded_statuses = value.semantic == hand::TelemetrySemantic::kFaults &&
-                                                        state_supported("fault_statuses", caps, identity);
-                telemetry_capability.has_raw_unit = value.raw_unit.has_value();
-                telemetry_capability.raw_unit = value.raw_unit.value_or("");
-                telemetry_capability.has_raw_scale_note = value.raw_scale_note.has_value();
-                telemetry_capability.raw_scale_note = value.raw_scale_note.value_or("");
-                telemetry_capability.unit_confidence = confidence(value.unit_confidence);
-                telemetry_capability.read_mode = read_mode(value.read_mode);
-                if (value.recommended_period_ms && *value.recommended_period_ms > 0) {
-                    telemetry_capability.recommended_hz = 1000.0 / *value.recommended_period_ms;
-                }
-                // minimum_period_ms is scheduling advice, not a measured maximum rate.
-                telemetry_capability.stale_after_s = value.freshness_ms.value_or(0.0) / 1000.0;
-                telemetry_capability.device_measured = value.device_measured;
-                telemetry_capability.device_queried = value.device_queried;
-                result.telemetry.push_back(std::move(telemetry_capability));
-            }
-        }
-
-        void append_force_field_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            for (const auto &value : caps.force_fields()) {
-                msg::ForceFieldCapability field;
-                field.name = value.name;
-                field.support_known = value.supported.has_value();
-                field.supported = value.supported.value_or(false);
-                if (value.query_channel) {
-                    field.query_channel = semantic_name(*value.query_channel);
-                }
-                field.shared_fields = strings(value.shared_fields);
-                field.sensor_names = strings(value.sensor_names);
-                field.raw_unit = value.raw_unit.value_or("");
-                field.raw_encoding = value.raw_encoding.value_or("");
-                field.raw_scale_note = value.raw_scale_note.value_or("");
-                result.force_fields.push_back(std::move(field));
-            }
-        }
-
-        void append_transport_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            auto &transport = result.transport;
-            transport.kind = caps.transport.kind == hand::TransportKind::kCan ? "can" : "can_fd";
-            transport.has_nominal_bitrate = caps.transport.nominal_bitrate.has_value();
-            transport.nominal_bitrate = caps.transport.nominal_bitrate.value_or(0);
-            transport.has_data_bitrate = caps.transport.data_bitrate.has_value();
-            transport.data_bitrate = caps.transport.data_bitrate.value_or(0);
-            transport.addressing_note = caps.transport.addressing_note;
-        }
-
-        void append_operation_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            auto &operations = result.operations;
-            operations.read_device_info = caps.operations.read_device_info;
-            operations.clear_faults = caps.operations.clear_faults;
-            operations.enable = caps.operations.enable;
-            operations.disable = caps.operations.disable;
-            operations.calibrate = caps.operations.calibrate;
-            operations.save_parameters = caps.operations.save_parameters;
-            for (auto value : caps.operations.acknowledged_operations) {
-                operations.acknowledged_operations.push_back(operation_name(value));
-            }
-        }
-
-        void append_stall_capabilities(msg::HandCapabilities &result, const hand::DeviceCapabilities &caps) {
-            auto &operations = result.operations;
-            const std::array stall_semantics = {hand::TelemetrySemantic::kStallDetectionTimes,
-                                                hand::TelemetrySemantic::kStallThresholds,
-                                                hand::TelemetrySemantic::kStallHoldCurrents};
-            auto &stall = result.stall_protection;
-            const std::array fields = {&stall.detection_time, &stall.threshold, &stall.hold_current};
-            bool readable = true;
-            bool writable = true;
-            for (size_t i = 0; i < 3; ++i) {
-                const auto *input = caps.telemetry_channel(stall_semantics[i]);
-                const std::array commands = {hand::CommandSemantic::kStallDetectionTimes,
-                                             hand::CommandSemantic::kStallThresholds,
-                                             hand::CommandSemantic::kStallHoldCurrents};
-                const auto command = commands[i];
-                auto &out = *fields[i];
-                out.semantic = semantic_name(stall_semantics[i]);
-                out.read_supported = input != nullptr;
-                out.write_supported = caps.supports(command);
-                readable = readable && out.read_supported;
-                writable = writable && out.write_supported;
-                if (input == nullptr) {
-                    continue;
-                }
-                out.channel_names = strings(input->channels);
-                out.raw_encoding = input->raw_encoding;
-                out.has_raw_unit = input->raw_unit.has_value();
-                out.raw_unit = input->raw_unit.value_or("");
-                out.has_raw_scale_note = input->raw_scale_note.has_value();
-                out.raw_scale_note = input->raw_scale_note.value_or("");
-                out.unit_confidence = confidence(input->unit_confidence);
-                if (input->raw_range) {
-                    for (size_t j = 0; j < input->channels.size(); ++j) {
-                        out.raw_ranges.push_back(range(input->raw_range.value_or(hand::NumericRange{}), out.raw_unit));
-                    }
-                }
-            }
-            stall.supported = readable || writable;
-            stall.read_supported = operations.read_stall_protection = readable;
-            stall.write_supported = operations.write_stall_protection = writable;
-            stall.has_hold_current = fields[2]->read_supported || fields[2]->write_supported;
-            stall.channel_names = fields[0]->channel_names;
-            stall.physical_semantics_confidence = "unknown";
-        }
-    }
-    msg::HandCapabilities capabilities(const hand::DeviceCapabilities &caps,
-                                       const std::optional<hand::DeviceIdentity> &identity) {
-        msg::HandCapabilities result;
-        result.revision = "1.5"; // ROS wire schema; independent of SDK capability schema.
-        result.identity = identity_message(caps, identity);
-        append_joint_capabilities(result, caps);
-        append_command_capabilities(result, caps);
-        append_telemetry_capabilities(result, caps, identity);
-        append_force_field_capabilities(result, caps);
-        append_transport_capabilities(result, caps);
-        append_operation_capabilities(result, caps);
-        append_stall_capabilities(result, caps);
-        return result;
-    }
-    msg::HandDeviceInfo device_info(const hand::DeviceIdentity &value, const rclcpp::Time &now, uint64_t generation) {
-        msg::HandDeviceInfo result;
-        result.model = model_name(value.model);
-        result.side = side_name(value.side);
-        result.has_serial_number = value.serial_number.has_value();
-        result.serial_number = value.serial_number.value_or("");
-        result.has_product_code = value.product_code.has_value();
-        result.product_code = value.product_code.value_or("");
-        auto version = [](const std::optional<std::string> &source, msg::VersionField &target) {
-            target.available = source.has_value();
-            target.raw_text = target.text = source.value_or("");
-        };
-        version(value.hardware_version, result.pcb_version);
-        version(value.firmware_version, result.firmware_version);
-        version(value.mechanical_version, result.mechanical_version);
-        result.has_protocol_name = value.protocol_name.has_value();
-        result.protocol_name = value.protocol_name.value_or("");
-        result.has_protocol_version = value.protocol_version.has_value();
-        result.protocol_version = value.protocol_version.value_or("");
-        result.has_microcontroller_uid = value.device_uid.has_value();
-        result.microcontroller_uid = value.device_uid.value_or("");
-        result.capability_revision = "1.5";
-        hand::SampleMeta meta;
-        meta.valid = true;
-        meta.stale = false;
-        meta.collected_at = value.timestamp;
-        meta.connection_generation = generation;
-        meta.origin = hand::TelemetryValueOrigin::kDeviceConfigured;
-        meta.delivery = hand::TelemetryDelivery::kQueryResponse;
-        result.meta = metadata(meta, now);
-        return result;
-    }
-    msg::HandJointState angles(const hand::AngleSample &value, const hand::DeviceCapabilities &caps,
-                               const rclcpp::Time &now) {
-        msg::HandJointState result;
-        for (const auto &joint : caps.joints) {
-            result.joint_names.emplace_back(joint.name);
-        }
-        result.raw = value.raw;
-        const auto nan = std::numeric_limits<double>::quiet_NaN();
-        for (size_t i = 0; i < caps.joints.size(); ++i) {
-            const bool percent_valid = i < value.percent.size() && value.percent[i].has_value();
-            const bool physical_valid = i < value.physical_rad.size() && value.physical_rad[i].has_value();
-            result.percent.push_back(i < value.percent.size() ? value.percent[i].value_or(nan) : nan);
-            result.percent_valid.push_back(percent_valid);
-            result.physical_rad.push_back(i < value.physical_rad.size() ? value.physical_rad[i].value_or(nan) : nan);
-            result.physical_rad_valid.push_back(physical_valid);
-        }
-        result.meta = metadata(value.meta, now);
-        return result;
-    }
-    msg::HandTelemetry telemetry(const hand::RawVectorSample &value, const hand::TelemetryCapability &caps,
-                                 const rclcpp::Time &now) {
-        msg::HandTelemetry result;
-        result.semantic = semantic_name(caps.semantic);
-        result.channel_names = strings(caps.channels);
-        result.raw = value.raw;
-        result.raw_unit = caps.raw_unit.value_or("");
-        result.raw_scale_note = caps.raw_scale_note.value_or("");
-        result.unit_confidence = confidence(caps.unit_confidence);
-        result.device_measured = caps.device_measured;
-        result.device_queried = caps.device_queried;
-        result.meta = metadata(value.meta, now);
-        return result;
-    }
-    msg::HandForceField force_field(const hand::ForceFieldSample &value, const rclcpp::Time &now) {
-        msg::HandForceField result;
-        result.name = value.name;
-        result.query_channel = semantic_name(value.query_channel);
-        result.scale_note = value.scale_note.value_or("");
-        result.meta = metadata(value.meta, now);
-        for (size_t i = 0; i < value.sensor_names.size(); ++i) {
-            msg::ForceSensorValue sensor;
-            sensor.sensor_name = value.sensor_names[i];
-            sensor.present = i < value.raw.size() && value.raw[i].has_value();
-            if (i < value.raw.size()) {
-                sensor.raw = value.raw[i].value_or(std::vector<double>{});
-            }
-            if (i < value.units.size()) {
-                sensor.unit = value.units[i].value_or("");
-            }
-            if (i < value.encodings.size()) {
-                sensor.encoding = value.encodings[i].value_or("");
-            }
-            if (i < value.valid_values.size()) {
-                for (bool const valid : value.valid_values[i].value_or(std::vector<bool>{})) {
-                    sensor.valid_values.push_back(valid);
-                }
-            }
-            result.sensors.push_back(std::move(sensor));
-        }
-        return result;
-    }
-    msg::HandTactileState tactile(const hand::ForceSample &value, const hand::TelemetryCapability &caps,
-                                  const rclcpp::Time &now) {
-        msg::HandTactileState result;
-        result.meta = metadata(value.meta, now);
-        result.raw_unit = caps.raw_unit.value_or("");
-        result.raw_scale_note = caps.raw_scale_note.value_or("");
-        result.unit_confidence = confidence(caps.unit_confidence);
-        for (const auto &input : value.tactile) {
-            msg::TactileMatrix matrix;
-            matrix.finger_name = input.name;
-            matrix.rows = input.rows;
-            matrix.columns = input.columns;
-            for (const auto &row : input.raw) {
-                matrix.raw.insert(matrix.raw.end(), row.begin(), row.end());
-            }
-            matrix.has_online = input.online.has_value();
-            matrix.online = input.online.value_or(false);
-            result.fingers.push_back(std::move(matrix));
-        }
-        return result;
-    }
-    msg::HandTactileSensorState sensors(const hand::ForceSample &value, const rclcpp::Time &now) {
-        msg::HandTactileSensorState result;
-        result.meta = metadata(value.meta, now);
-        for (const auto &input : value.sensors) {
-            msg::HandTactileSensor sensor;
-            sensor.finger_name = input.sensor_name;
-            sensor.selected_sensor = input.selected_sensor;
-            sensor.available = input.available;
-            sensor.sensor_type = input.sensor_type;
-            sensor.data_unit = input.data_unit;
-            sensor.descriptor = input.descriptor;
-            sensor.requested_rows = input.rows;
-            sensor.requested_columns = input.columns;
-            sensor.raw_bytes = input.raw_data;
-            sensor.total_data_length = input.raw_data.size();
-            for (size_t i = 0; i < input.fields.size(); ++i) {
-                const auto &source = input.fields[i];
-                msg::HandTactileField field;
-                field.semantic = source.semantic;
-                field.data_type = source.encoding;
-                field.element_count = source.count;
-                field.byte_offset = source.offset;
-                const auto end = i + 1 < input.fields.size() ? input.fields[i + 1].offset : input.raw_data.size();
-                field.byte_length = end >= source.offset ? end - source.offset : 0;
-                field.values = source.values;
-                // Component count/window flags are unavailable in this SDK facade.
-                sensor.fields.push_back(std::move(field));
-            }
-            result.sensors.push_back(std::move(sensor));
-        }
-        return result;
-    }
-    msg::HandNormalForceResultant normal_force(const hand::NormalForceResultantSample &value, const rclcpp::Time &now) {
-        msg::HandNormalForceResultant result;
-        result.finger_names = value.sensor_names;
-        result.normal_force_resultant = value.raw;
-        for (const auto &unit : value.units) {
-            result.units.push_back(unit.value_or(""));
-        }
-        result.meta = metadata(value.meta, now);
-        return result;
-    }
     uint8_t command_stage(hand::CommandStage value) {
         switch (value) {
         case hand::CommandStage::kAccepted:
@@ -697,5 +157,339 @@ namespace linkerbot_hand_ros_cpp {
             return "validation";
         }
         return "internal";
+    }
+
+    namespace {
+        // The public model spelling differs from the lower-case launch parameter.
+        std::string wire_model(hand::Model model) {
+            switch (model) {
+            case hand::Model::kL6:
+                return "L6";
+            case hand::Model::kO6:
+                return "O6";
+            case hand::Model::kL20Lite:
+                return "L20Lite";
+            case hand::Model::kL20:
+                return "L20";
+            case hand::Model::kL30:
+                return "L30";
+            case hand::Model::kO30:
+                return "O30";
+            default:
+                return "";
+            }
+        }
+
+        msg::NumericRange range(const hand::NumericRange &value) {
+            msg::NumericRange result;
+            result.minimum = value.minimum;
+            result.maximum = value.maximum;
+            result.integer_only = value.integer_only;
+            result.has_step = value.step.has_value();
+            result.step = value.step.value_or(0.0);
+            return result;
+        }
+
+        void append_controls(msg::HandDeviceDescription &result, const hand::DeviceCapabilities &caps) {
+            if (const auto *angle = caps.command(hand::CommandSemantic::kAngles)) {
+                result.angle_command_feedback = angle->returns_current_state;
+                result.joints.reserve(caps.joints.size());
+                for (const auto &value : caps.joints) {
+                    msg::JointControl joint;
+                    joint.name = value.name;
+                    joint.raw_range = range(value.raw_angle_range);
+                    if (value.percent_mapping) {
+                        joint.percent.supported = true;
+                        joint.percent.raw_at_zero = value.percent_mapping->raw_at_zero;
+                        joint.percent.raw_at_hundred = value.percent_mapping->raw_at_hundred;
+                    }
+                    result.joints.push_back(std::move(joint));
+                }
+            }
+            for (const auto &value : caps.commands) {
+                if (value.semantic == hand::CommandSemantic::kAngles) {
+                    continue;
+                }
+                msg::RawCommandSpec command;
+                command.semantic = semantic_name(value.semantic);
+                command.raw_ranges.reserve(value.channels.size());
+                for (size_t i = 0; i < value.channels.size(); ++i) {
+                    const auto *bounds = value.range_for(i);
+                    if (bounds == nullptr) {
+                        throw hand::ValidationError("missing command channel bounds for " + command.semantic);
+                    }
+                    command.raw_ranges.push_back(range(*bounds));
+                }
+                result.commands.push_back(std::move(command));
+            }
+        }
+
+        bool uses_descriptors(const hand::DeviceCapabilities &caps) {
+            const auto *channel = caps.telemetry_channel(hand::TelemetrySemantic::kForce);
+            return channel != nullptr && (channel->raw_encoding == "o30_tactile_descriptor" ||
+                                          channel->raw_encoding == "hop_tactile_descriptor");
+        }
+
+        // The SDK merges repeated descriptor segments in wire order and keeps
+        // missing finger slots. Use that projection for the counts and units too.
+        std::vector<msg::TactileSensorLayout> descriptor_layouts(const hand::ForceSample &force) {
+            std::vector<msg::TactileSensorLayout> sensors;
+            sensors.reserve(force.sensors.size());
+            for (const auto &input : force.sensors) {
+                auto &sensor = sensors.emplace_back();
+                sensor.sensor_name = input.sensor_name;
+                if (input.sensor_type != "UNKNOWN") {
+                    sensor.sensor_type = input.sensor_type;
+                }
+                sensor.data_unit = input.data_unit;
+                // A requested HOP window alone does not prove physical occupancy.
+                // This SDK does not expose the rectangle-fill bit on a ForceSample.
+                for (const auto &field : force.fields) {
+                    const auto slot =
+                        std::find(field.sensor_names.begin(), field.sensor_names.end(), input.sensor_name);
+                    if (slot == field.sensor_names.end()) {
+                        continue;
+                    }
+                    const auto i = static_cast<size_t>(slot - field.sensor_names.begin());
+                    if (i >= field.raw.size()) {
+                        continue;
+                    }
+                    const auto &points = field.raw[i];
+                    if (!points || points->empty()) {
+                        continue;
+                    }
+                    auto &layout = sensor.fields.emplace_back();
+                    layout.semantic = field.name;
+                    layout.component_count = 1;
+                    layout.element_count = static_cast<uint32_t>(points->size());
+                    if (i < field.units.size()) {
+                        layout.unit = field.units[i].value_or("");
+                    }
+                    if (i < field.encodings.size()) {
+                        layout.encoding = field.encodings[i].value_or("");
+                    }
+                }
+            }
+            return sensors;
+        }
+
+        std::vector<msg::TactileSensorLayout> sensor_layouts(const hand::DeviceCapabilities &caps,
+                                                             const hand::ForceSample *force) {
+            if (uses_descriptors(caps)) {
+                return force != nullptr ? descriptor_layouts(*force) : std::vector<msg::TactileSensorLayout>{};
+            }
+            std::vector<msg::TactileSensorLayout> result;
+            for (const auto &field : caps.force_fields()) {
+                if (!field.supported.value_or(false) || !field.query_channel || !caps.supports(*field.query_channel)) {
+                    continue;
+                }
+                const auto *channel = caps.telemetry_channel(*field.query_channel);
+                msg::TactileFieldLayout layout;
+                layout.semantic = field.name;
+                layout.encoding = field.raw_encoding.value_or("");
+                layout.unit = field.raw_unit.value_or("");
+                layout.component_count = 1;
+                layout.element_count = 1;
+                if (channel->shape.size() == 3) {
+                    layout.rows = static_cast<uint16_t>(channel->shape[1]);
+                    layout.columns = static_cast<uint16_t>(channel->shape[2]);
+                    layout.element_count = static_cast<uint32_t>(layout.rows) * layout.columns;
+                }
+                for (const auto name : field.sensor_names) {
+                    const auto found = std::find_if(result.begin(), result.end(),
+                                                    [name](const auto &sensor) { return sensor.sensor_name == name; });
+                    auto &sensor = found == result.end() ? result.emplace_back() : *found;
+                    sensor.sensor_name = name;
+                    if (layout.rows != 0 && layout.columns != 0) {
+                        sensor.rows = layout.rows;
+                        sensor.columns = layout.columns;
+                        sensor.layout.assign(layout.element_count, 1);
+                    }
+                    sensor.fields.push_back(layout);
+                }
+            }
+            return result;
+        }
+
+        std::string tactile_state(const hand::DeviceCapabilities &caps,
+                                  const std::vector<msg::TactileSensorLayout> &sensors) {
+            if (!sensors.empty() && std::all_of(sensors.begin(), sensors.end(),
+                                                [](const auto &sensor) { return sensor.sensor_type == "NO_SENSOR"; })) {
+                return "absent";
+            }
+            if (std::any_of(sensors.begin(), sensors.end(),
+                            [](const auto &sensor) { return !sensor.fields.empty(); })) {
+                return "available";
+            }
+            const auto fields = caps.force_fields();
+            if (std::any_of(fields.begin(), fields.end(),
+                            [](const auto &field) { return !field.supported.has_value(); })) {
+                return "undiscovered";
+            }
+            return std::any_of(
+                       fields.begin(), fields.end(),
+                       [](const auto &field) { return field.supported.value_or(false) && !field.firmware_unsupported; })
+                       ? "available"
+                       : "unsupported";
+        }
+    } // namespace
+
+    msg::HandDeviceDescription device_description(const hand::DeviceCapabilities &caps,
+                                                  const std::optional<hand::DeviceIdentity> &identity,
+                                                  uint64_t generation, const hand::ForceSample *force) {
+        msg::HandDeviceDescription result;
+        result.connection_generation = generation;
+        result.verified = identity.has_value();
+        result.model = wire_model(caps.model);
+        result.side = side_name(caps.side);
+        result.protocol = (caps.model == hand::Model::kO30 || uses_descriptors(caps)) ? "hop" : "legacy";
+        result.transport = caps.transport.kind == hand::TransportKind::kCan ? "can" : "can_fd";
+        result.enable = caps.operations.enable;
+        result.disable = caps.operations.disable;
+        append_controls(result, caps);
+        result.streams.reserve(caps.telemetry.size());
+        for (const auto &channel : caps.telemetry) {
+            if (!caps.supports(channel.semantic)) {
+                continue;
+            }
+            auto &stream = result.streams.emplace_back();
+            stream.semantic = semantic_name(channel.semantic);
+            stream.channel_names = std::vector<std::string>(channel.channels.begin(), channel.channels.end());
+            stream.stale_after_s = channel.freshness_ms.value_or(0.0) / 1000.0;
+        }
+        result.sensors = sensor_layouts(caps, force);
+        result.tactile_state = tactile_state(caps, result.sensors);
+        return result;
+    }
+
+    std::vector<msg::SensorInfo> sensor_info(const hand::DeviceCapabilities &caps, const hand::ForceSample *force) {
+        std::vector<msg::SensorInfo> result;
+        for (const auto &sensor : sensor_layouts(caps, force)) {
+            auto &info = result.emplace_back();
+            info.sensor_name = sensor.sensor_name;
+            info.sensor_type = sensor.sensor_type;
+            info.rows = sensor.rows;
+            info.columns = sensor.columns;
+            info.layout = sensor.layout;
+            for (const auto &field : sensor.fields) {
+                info.fields.push_back(field.semantic);
+                info.units.push_back(field.unit);
+            }
+        }
+        return result;
+    }
+
+    msg::HandDeviceInfo device_info(const hand::DeviceIdentity &value) {
+        msg::HandDeviceInfo result;
+        result.model = wire_model(value.model);
+        result.side = side_name(value.side);
+        result.serial_number = value.serial_number.value_or("");
+        result.product_code = value.product_code.value_or("");
+        result.pcb_version.text = value.hardware_version.value_or("");
+        result.firmware_version.text = value.firmware_version.value_or("");
+        result.mechanical_version.text = value.mechanical_version.value_or("");
+        result.protocol_name = value.protocol_name.value_or("");
+        result.protocol_version = value.protocol_version.value_or("");
+        result.microcontroller_uid = value.device_uid.value_or("");
+        return result;
+    }
+
+    msg::HandJointState angles(const hand::AngleSample &value, const hand::DeviceCapabilities &caps,
+                               const rclcpp::Time &now) {
+        if (value.raw.size() != caps.joints.size()) {
+            throw hand::ValidationError("angle sample shape does not match capabilities");
+        }
+        msg::HandJointState result;
+        if (value.meta.collected_at) {
+            result.header.stamp = project_time(*value.meta.collected_at, now);
+        }
+        if (const auto *channel = caps.telemetry_channel(hand::TelemetrySemantic::kAngles)) {
+            result.unit = channel->raw_unit.value_or("");
+        }
+        result.raw = value.raw;
+        return result;
+    }
+
+    msg::HandStateTelemetry telemetry(const hand::RawVectorSample &value, const hand::TelemetryCapability &caps,
+                                      const rclcpp::Time &now) {
+        const auto count = std::accumulate(caps.shape.begin(), caps.shape.end(), size_t{1}, std::multiplies<>{});
+        if (value.raw.size() != count) {
+            throw hand::ValidationError("telemetry sample shape does not match capabilities");
+        }
+        msg::HandStateTelemetry result;
+        if (value.meta.collected_at) {
+            result.header.stamp = project_time(*value.meta.collected_at, now);
+        }
+        result.unit = caps.raw_unit.value_or("");
+        result.raw = value.raw;
+        return result;
+    }
+
+    namespace {
+        bool field_shape(msg::HandForceField &result, const hand::ForceFieldSample &value,
+                         const hand::DeviceCapabilities &caps) {
+            const auto *channel = caps.telemetry_channel(value.query_channel);
+            const bool matrix = channel != nullptr && channel->shape.size() == 3 && value.name == "fn";
+            const auto count = matrix ? channel->shape[1] * channel->shape[2] : size_t{1};
+            if (!std::all_of(value.raw.begin(), value.raw.end(),
+                             [count](const auto &slot) { return !slot || slot->empty() || slot->size() == count; })) {
+                return false;
+            }
+            if (matrix) {
+                result.rows = static_cast<uint16_t>(channel->shape[1]);
+                result.cols = static_cast<uint16_t>(channel->shape[2]);
+                result.layout.assign(count, 1);
+                if (caps.model == hand::Model::kL20 && result.rows == 12 && result.cols == 6) {
+                    std::swap(result.rows, result.cols);
+                    return true;
+                }
+            } else if (std::any_of(value.raw.begin(), value.raw.end(),
+                                   [](const auto &slot) { return slot && !slot->empty(); })) {
+                result.rows = result.cols = 1;
+            }
+            return false;
+        }
+    }
+
+    msg::HandForceField force_field(const hand::ForceFieldSample &value, const hand::DeviceCapabilities &caps,
+                                    const rclcpp::Time &now) {
+        if (value.raw.size() != value.units.size() ||
+            (!value.valid_values.empty() && value.raw.size() != value.valid_values.size())) {
+            throw hand::ValidationError("force units and validity masks must match sensor slots");
+        }
+        msg::HandForceField result;
+        if (value.meta.collected_at) {
+            result.header.stamp = project_time(*value.meta.collected_at, now);
+        }
+        result.fields.push_back(value.name);
+        const bool transpose = field_shape(result, value, caps);
+        result.sensors.reserve(value.raw.size());
+        result.units.reserve(value.raw.size());
+        for (size_t i = 0; i < value.raw.size(); ++i) {
+            result.units.push_back(value.units[i].value_or(""));
+            auto &sensor = result.sensors.emplace_back();
+            const auto &slot = value.raw[i];
+            if (!slot) {
+                continue;
+            }
+            const auto &points = *slot;
+            const std::vector<bool> *mask = nullptr;
+            if (!value.valid_values.empty()) {
+                const auto &validity = value.valid_values[i];
+                if (validity) {
+                    mask = &*validity;
+                }
+            }
+            if (mask != nullptr && mask->size() != points.size()) {
+                throw hand::ValidationError("force validity mask does not match sensor values");
+            }
+            sensor.raw.reserve(points.size());
+            for (size_t j = 0; j < points.size(); ++j) {
+                const auto index = transpose ? (j % result.cols) * result.rows + j / result.cols : j;
+                sensor.raw.push_back(mask == nullptr || (*mask)[index] ? points[index]
+                                                                       : std::numeric_limits<double>::quiet_NaN());
+            }
+        }
+        return result;
     }
 } // namespace linkerbot_hand_ros_cpp

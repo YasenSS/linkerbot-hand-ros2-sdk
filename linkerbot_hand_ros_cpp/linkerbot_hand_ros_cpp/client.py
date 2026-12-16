@@ -1,4 +1,4 @@
-"""Persistent typed ROS client mirroring the HandDevice 1.0 command names."""
+"""Persistent typed ROS client for continuous hand control commands."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -20,14 +20,13 @@ from rclpy.subscription import Subscription
 from rclpy.task import Future
 
 from linkerbot_hand_msgs.msg import (
-    CommandCapability,
-    ForceFieldCapability,
-    HandCapabilities,
     HandCommandStatus,
     HandCommandStatusBatch,
+    HandDeviceDescription,
     HandJointCommand,
     HandRawCommand,
-    TelemetryCapability,
+    RawCommandSpec,
+    StreamPolicy,
 )
 
 from .driver_readiness import DriverReadiness
@@ -35,15 +34,9 @@ from .qos import COMMAND_QOS, HIGH_RATE_PUBLISHER_EVENTS, METADATA_QOS, STATUS_Q
 
 _RAW_COMMANDS = (
     "speeds",
-    "accelerations",
     "current_limits",
     "torques_limits",
     "torques",
-    "motion_times",
-    "limit_compensations",
-    "position_kp",
-    "position_kd",
-    "torque_kd",
 )
 _TERMINAL_STAGES = {
     HandCommandStatus.STAGE_ACKNOWLEDGED,
@@ -74,11 +67,17 @@ class _PendingWait:
 
 
 class HandCommandClient:
-    """Reuse typed publishers and capability-derived validation for one driver.
+    """Reuse typed publishers and driver-provided validation for one driver.
 
     Prefer the async waits inside executor callbacks. Synchronous waits require
     another free executor thread; a single-threaded callback must never block
     waiting for messages that its own executor needs to receive.
+
+    command_semantics limits publishers to requested, supported continuous commands.
+    Low-frequency configuration uses ROS SetRawValues services instead.
+    Observers run after client cache updates, outside its lock, on the ROS callback
+    thread; they must not mutate or retain mutable message references. The async
+    wait timer is allocated only when an async wait is first requested.
     """
 
     def __init__(
@@ -88,18 +87,35 @@ class HandCommandClient:
         *,
         status_capacity: int = 512,
         client_id: int | None = None,
+        command_semantics: Sequence[str] | None = None,
+        on_description: Callable[[HandDeviceDescription], None] | None = None,
+        on_status_batch: Callable[[HandCommandStatusBatch], None] | None = None,
     ) -> None:
         root = driver_name.rstrip("/")
         if not root:
             raise ValueError("driver_name must not be empty")
         if type(status_capacity) is not int or status_capacity <= 0:
             raise ValueError("status_capacity must be a positive int")
+        semantics = tuple(
+            ("angles", *_RAW_COMMANDS)
+            if command_semantics is None
+            else command_semantics
+        )
+        if (
+            not semantics
+            or len(set(semantics)) != len(semantics)
+            or any(name not in ("angles", *_RAW_COMMANDS) for name in semantics)
+        ):
+            raise ValueError("command_semantics must contain unique supported commands")
+        self._on_description = on_description
+        self._on_status_batch = on_status_batch
         self._node = node
         self._driver_name = root
         self._status_capacity = status_capacity
         self._client_id = _resolve_client_id(client_id)
+        self._command_semantics = frozenset(semantics)
         self._condition = threading.Condition(threading.RLock())
-        self._capabilities: HandCapabilities | None = None
+        self._description: HandDeviceDescription | None = None
         self._statuses: OrderedDict[int, HandCommandStatus] = OrderedDict()
         self._sequence = 0
         self._destroyed = False
@@ -111,24 +127,18 @@ class HandCommandClient:
         self._wait_timer = None
         self._readiness: DriverReadiness | None = None
         try:
-            self._angle_publisher = node.create_publisher(
-                HandJointCommand,
-                self._topic("command/angles"),
-                COMMAND_QOS,
-                event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
-            )
-            for semantic in _RAW_COMMANDS:
-                self._raw_publishers[semantic] = node.create_publisher(
-                    HandRawCommand,
-                    self._topic(f"command/{semantic}"),
+            if "angles" in semantics:
+                self._angle_publisher = node.create_publisher(
+                    HandJointCommand,
+                    self._topic("command/angles"),
                     COMMAND_QOS,
                     event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
                 )
             self._subscriptions.append(
                 node.create_subscription(
-                    HandCapabilities,
-                    self._topic("capabilities"),
-                    self._update_capabilities,
+                    HandDeviceDescription,
+                    self._topic("_internal/description"),
+                    self._update_description,
                     METADATA_QOS,
                     callback_group=self._callback_group,
                 )
@@ -141,12 +151,6 @@ class HandCommandClient:
                     STATUS_QOS,
                     callback_group=self._callback_group,
                 )
-            )
-            self._wait_timer = node.create_timer(
-                0.05,
-                self._poll_waits,
-                callback_group=self._callback_group,
-                clock=Clock(clock_type=ClockType.STEADY_TIME),
             )
             self._readiness = DriverReadiness(node, root)
         except Exception:
@@ -167,20 +171,16 @@ class HandCommandClient:
     @property
     def model(self) -> str | None:
         with self._condition:
-            return (
-                None
-                if self._capabilities is None
-                else self._capabilities.identity.model
-            )
+            return None if self._description is None else self._description.model
 
     @property
     def joint_names(self) -> tuple[str, ...]:
         with self._condition:
-            if self._capabilities is None:
+            if self._description is None:
                 return ()
-            return tuple(joint.name for joint in self._capabilities.joints)
+            return tuple(joint.name for joint in self._description.joints)
 
-    def telemetry_capability(self, semantic: str) -> TelemetryCapability | None:
+    def _telemetry(self, semantic: str) -> StreamPolicy | None:
         """Return a copy of enabled telemetry metadata, or None if unavailable.
 
         This reads the last capability message; it does not establish driver
@@ -189,48 +189,25 @@ class HandCommandClient:
 
         with self._condition:
             self._require_alive()
-            if (
-                self._capabilities is None
-                or semantic in self._capabilities.firmware_unsupported_telemetry
-            ):
+            if self._description is None:
                 return None
             return next(
                 (
                     deepcopy(value)
-                    for value in self._capabilities.telemetry
+                    for value in self._description.streams
                     if value.semantic == semantic
                 ),
                 None,
             )
 
-    def force_field_capability(self, name: str) -> ForceFieldCapability | None:
-        """Return cached field metadata, including unknown/unsupported states.
-
-        This performs no device I/O. Read values from state/force_<name>.
-        """
-        if name not in {"fn", "fns", "ft", "fts", "fd", "fds", "px"}:
-            raise ValueError("force field must be fn/fns/ft/fts/fd/fds/px")
-        with self._condition:
-            self._require_alive()
-            if self._capabilities is None:
-                return None
-            return next(
-                (
-                    deepcopy(value)
-                    for value in self._capabilities.force_fields
-                    if value.name == name
-                ),
-                None,
-            )
-
     def is_ready(self, semantic: str = "angles") -> bool:
-        """Require verified capabilities and fresh active state of this driver."""
+        """Require verified device metadata and fresh active state of this driver."""
 
         with self._condition:
             self._require_alive()
-            if self._capabilities is None or not self._capabilities.identity.verified:
+            if self._description is None or not self._description.verified:
                 return False
-            capability = self._command_capability(semantic)
+            capability = self._command_spec(semantic)
             if capability is None:
                 return False
             return self._command_interface_active(semantic)
@@ -266,7 +243,7 @@ class HandCommandClient:
         return self._add_wait(timeout_s, semantic=semantic)
 
     def set_percent_angles(self, values: Sequence[float]) -> CommandPublication:
-        """Publish strict ``0..100`` targets in capability joint order."""
+        """Publish strict ``0..100`` targets in driver joint order."""
 
         normalized = self._validate_percent_angles(values)
         sequence = self._next_sequence()
@@ -290,7 +267,7 @@ class HandCommandClient:
         )
 
     def set_angles(self, values: Sequence[float]) -> CommandPublication:
-        """Publish exact protocol angle values in capability joint order."""
+        """Publish exact protocol angle values in driver joint order."""
 
         normalized = self._validate_raw("angles", values)
         sequence = self._next_sequence()
@@ -316,9 +293,6 @@ class HandCommandClient:
     def set_speeds(self, values: Sequence[float]) -> CommandPublication:
         return self._set_raw("speeds", values)
 
-    def set_accelerations(self, values: Sequence[float]) -> CommandPublication:
-        return self._set_raw("accelerations", values)
-
     def set_current_limits(self, values: Sequence[float]) -> CommandPublication:
         return self._set_raw("current_limits", values)
 
@@ -327,31 +301,6 @@ class HandCommandClient:
 
     def set_torques(self, values: Sequence[float]) -> CommandPublication:
         return self._set_raw("torques", values)
-
-    def set_motion_times(self, values: Sequence[float]) -> CommandPublication:
-        return self._set_raw("motion_times", values)
-
-    def set_limit_compensations(self, values: Sequence[float]) -> CommandPublication:
-        """Publish raw limit compensation; SDK acceptance uses the bounded FIFO.
-
-        Publication does not imply acceptance or protocol acknowledgement.
-        Use the reliable set_limit_compensations service when the caller needs
-        an immediate admission result, including queue-full rejection.
-        """
-
-        return self._set_raw("limit_compensations", values)
-
-    def set_position_kp(self, values: Sequence[float]) -> CommandPublication:
-        """Publish raw position proportional gains; no physical conversion."""
-        return self._set_raw("position_kp", values)
-
-    def set_position_kd(self, values: Sequence[float]) -> CommandPublication:
-        """Publish raw position derivative gains in capability channel order."""
-        return self._set_raw("position_kd", values)
-
-    def set_torque_kd(self, values: Sequence[float]) -> CommandPublication:
-        """Publish raw torque derivative gains; observe status for device ACK."""
-        return self._set_raw("torque_kd", values)
 
     def get_status(self, user_sequence: int) -> HandCommandStatus | None:
         """Return the latest cached SDK stage for one published command."""
@@ -418,6 +367,13 @@ class HandCommandClient:
         timeout = _positive_timeout(timeout_s)
         with self._condition:
             self._require_alive()
+            if self._wait_timer is None:
+                self._wait_timer = self._node.create_timer(
+                    0.05,
+                    self._poll_waits,
+                    callback_group=self._callback_group,
+                    clock=Clock(clock_type=ClockType.STEADY_TIME),
+                )
             future = Future(executor=self._node.executor)
             self._pending_waits.append(
                 _PendingWait(
@@ -468,17 +424,18 @@ class HandCommandClient:
         semantic: str,
         values: Sequence[float],
     ) -> CommandPublication:
-        normalized = self._validate_raw(semantic, values)
-        sequence = self._next_sequence()
-        publisher_stamp = self._publisher_stamp()
-        self._raw_publishers[semantic].publish(
-            HandRawCommand(
-                client_id=self._client_id,
-                user_sequence=sequence,
-                publisher_stamp=publisher_stamp,
-                raw=normalized,
+        with self._condition:
+            normalized = self._validate_raw(semantic, values)
+            sequence = self._next_sequence()
+            publisher_stamp = self._publisher_stamp()
+            self._raw_publishers[semantic].publish(
+                HandRawCommand(
+                    client_id=self._client_id,
+                    user_sequence=sequence,
+                    publisher_stamp=publisher_stamp,
+                    raw=normalized,
+                )
             )
-        )
         return CommandPublication(
             self._client_id,
             sequence,
@@ -492,15 +449,19 @@ class HandCommandClient:
         self,
         values: Sequence[float],
     ) -> tuple[float, ...]:
-        normalized = _finite_values(values)
-        capability = self._require_command_capability("angles")
-        if len(normalized) != len(capability.channel_names):
-            raise ValueError("angles length does not match capability joint order")
-        if any(value < 0 or value > 100 for value in normalized):
-            raise ValueError("percent angles must be within 0..100")
-        if any(not mapping.supported for mapping in capability.percent_mappings):
-            raise ValueError("one or more angle axes lack a percent mapping")
-        return normalized
+        with self._condition:
+            normalized = _finite_values(values)
+            capability = self._require_command_spec("angles")
+            if len(normalized) != len(capability.raw_ranges):
+                raise ValueError("angles length does not match driver joint order")
+            if any(value < 0 or value > 100 for value in normalized):
+                raise ValueError("percent angles must be within 0..100")
+            if any(
+                not mapping.supported
+                for mapping in (joint.percent for joint in self._description.joints)
+            ):
+                raise ValueError("one or more angle axes lack a percent mapping")
+            return normalized
 
     def _validate_raw(
         self,
@@ -508,8 +469,8 @@ class HandCommandClient:
         values: Sequence[float],
     ) -> tuple[float, ...]:
         normalized = _finite_values(values)
-        capability = self._require_command_capability(semantic)
-        if len(normalized) != len(capability.channel_names):
+        capability = self._require_command_spec(semantic)
+        if len(normalized) != len(capability.raw_ranges):
             raise ValueError(f"{semantic} length does not match capability channels")
         for value, raw_range in zip(normalized, capability.raw_ranges, strict=True):
             if raw_range.integer_only and not value.is_integer():
@@ -524,11 +485,45 @@ class HandCommandClient:
             self._sequence += 1
             return self._sequence
 
-    def _update_capabilities(self, message: HandCapabilities) -> None:
+    def _update_description(self, message: HandDeviceDescription) -> None:
         with self._condition:
-            self._capabilities = message
+            if self._destroyed:
+                return
+            self._sync_raw_publishers(message)
+            self._description = message
             self._condition.notify_all()
         self._poll_waits()
+        if self._on_description is not None:
+            self._on_description(message)
+
+    def _sync_raw_publishers(self, message: HandDeviceDescription) -> None:
+        """Reconcile publishers under the client lock before caching metadata."""
+
+        supported = {
+            command.semantic
+            for command in message.commands
+            if message.verified
+            and command.semantic in self._command_semantics
+            and command.semantic in _RAW_COMMANDS
+        }
+        created: dict[str, Publisher] = {}
+        try:
+            for semantic in _RAW_COMMANDS:
+                if semantic in supported and semantic not in self._raw_publishers:
+                    created[semantic] = self._node.create_publisher(
+                        HandRawCommand,
+                        self._topic(f"command/{semantic}"),
+                        COMMAND_QOS,
+                        event_callbacks=HIGH_RATE_PUBLISHER_EVENTS,
+                    )
+        except Exception:
+            for publisher in created.values():
+                self._node.destroy_publisher(publisher)
+            raise
+        for semantic in tuple(self._raw_publishers):
+            if semantic not in supported:
+                self._node.destroy_publisher(self._raw_publishers.pop(semantic))
+        self._raw_publishers.update(created)
 
     def _update_status(self, message: HandCommandStatus) -> None:
         with self._condition:
@@ -544,6 +539,8 @@ class HandCommandClient:
             if changed:
                 self._condition.notify_all()
         self._poll_waits()
+        if self._on_status_batch is not None:
+            self._on_status_batch(message)
 
     def _store_status_locked(self, message: HandCommandStatus) -> bool:
         if message.client_id != self._client_id or message.user_sequence == 0:
@@ -554,12 +551,12 @@ class HandCommandClient:
             self._statuses.popitem(last=False)
         return True
 
-    def _require_command_capability(self, semantic: str) -> CommandCapability:
+    def _require_command_spec(self, semantic: str) -> RawCommandSpec:
         with self._condition:
             self._require_alive()
-            if self._capabilities is None or not self._capabilities.identity.verified:
-                raise RuntimeError("driver capability is not identity-verified")
-            capability = self._command_capability(semantic)
+            if self._description is None or not self._description.verified:
+                raise RuntimeError("driver identity is not verified")
+            capability = self._command_spec(semantic)
             if capability is None:
                 raise RuntimeError(f"driver does not declare {semantic} support")
             if not self._command_interface_active(semantic):
@@ -573,13 +570,18 @@ class HandCommandClient:
             and self._readiness.is_active(self._topic(f"command/{semantic}"))
         )
 
-    def _command_capability(self, semantic: str) -> CommandCapability | None:
-        if self._capabilities is None:
+    def _command_spec(self, semantic: str) -> RawCommandSpec | None:
+        if self._description is None:
             return None
+        if semantic == "angles" and self._description.joints:
+            return RawCommandSpec(
+                semantic="angles",
+                raw_ranges=[joint.raw_range for joint in self._description.joints],
+            )
         return next(
             (
                 capability
-                for capability in self._capabilities.commands
+                for capability in self._description.commands
                 if capability.semantic == semantic
             ),
             None,

@@ -17,5 +17,5 @@ namespace linkerbot_hand_ros_cpp {
         builtin_interfaces::msg::Time received;
     };
     msg::HandCommandStatus command_status(const hand::CommandHandle &handle, const CommandContext &context,
-                                          const rclcpp::Time &now);
+                                          const rclcpp::Time &now, bool publish_history);
 } // namespace linkerbot_hand_ros_cpp

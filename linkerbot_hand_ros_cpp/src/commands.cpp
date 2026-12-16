@@ -153,7 +153,7 @@ namespace linkerbot_hand_ros_cpp {
         throw std::logic_error("unknown command family");
     }
     msg::HandCommandStatus command_status(const hand::CommandHandle &handle, const CommandContext &context,
-                                          const rclcpp::Time &now) {
+                                          const rclcpp::Time &now, bool publish_history) {
         msg::HandCommandStatus result;
         result.client_id = context.client_id;
         result.user_sequence = context.sequence;
@@ -168,12 +168,15 @@ namespace linkerbot_hand_ros_cpp {
         result.ack_support = handle.ack_support() == hand::AckSupport::kUnsupported
                                  ? msg::HandCommandStatus::ACK_UNSUPPORTED
                                  : msg::HandCommandStatus::ACK_SUPPORTED;
-        for (const auto &value : history) {
-            msg::HandCommandTransition transition;
-            transition.stage = command_stage(value.stage);
-            transition.stamp = project_time(value.timestamp, now);
-            transition.sent_frames = value.sent_frames;
-            result.transitions.push_back(transition);
+        if (publish_history) {
+            result.transitions.reserve(history.size());
+            for (const auto &value : history) {
+                msg::HandCommandTransition transition;
+                transition.stage = command_stage(value.stage);
+                transition.stamp = project_time(value.timestamp, now);
+                transition.sent_frames = value.sent_frames;
+                result.transitions.push_back(transition);
+            }
         }
         if (stage == hand::CommandStage::kFailed || stage == hand::CommandStage::kCancelled) {
             result.error_code = stage == hand::CommandStage::kCancelled ? "closed" : "internal";

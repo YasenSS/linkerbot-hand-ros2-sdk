@@ -1,86 +1,95 @@
-# Python ROS2 公开接口与 C++ 对照
+# ROS 2 v3 接口与 C++ SDK 支持范围
 
-对照范围是本仓库 Python ROS2 包公开的 ROS 图接口、launch、参数、客户端与工具。
-行为差异尚未逐项统一。C++ 使用同一消息包，接口存在不表示当前型号支持该操作。
+C++ 驱动与 Python 驱动使用同一套 `linkerbot_hand_msgs` 3.x 定义。C++ 驱动在未激活时
+也会创建业务服务和命令订阅，便于检查 ROS 图。实际调用前请检查生命周期状态和设备能力。
+默认节点名为 `/linkerbot_hand`，下文的 `~` 表示节点私有命名空间。
 
-## 公开入口覆盖
+## 从 2.x 迁移
 
-| Python ROS2 功能 | C++ ROS2 对应入口 | 实现情况 |
-| --- | --- | --- |
-| 单手生命周期节点 | `hand_node` / `hand.launch.py` | C++ LifecycleNode；真实 SDK open/close/identity |
-| 多手容器 | `hand_container` / `multi_hand.launch.py` | 独立 namespace，分组启动及回滚 |
-| 单手发现 | `hand.launch.py discover:=true` | SDK discover + 唯一身份选择 |
-| 多手发现、导出及重新绑定 | multi launch 的 discover/config/output | 原生 SDK 发现，保存完整适配器配置及身份匹配 |
-| 公开启动/驱动参数名 | `public_parameters.json`、launch 与节点参数 | 全部提供；不支持的配置明确拒绝 |
-| 动态采样和发布频率 | `ros2 param set` | 验证、更新真实 polling，失败回滚旧计划 |
-| 自动重连与手动恢复 | `auto_reconnect` / `~/recover` | SDK recover + 退避；不重放运动目标 |
-| ROS Python 客户端 | `linkerbot_hand_ros_cpp.client.HandCommandClient` | 保留公开方法、签名；仅依赖 ROS 消息 |
-| 角度发送/交互/监视/频率工具 | angle_command / angle_controller / state_monitor / frequency_benchmark | 保留工具入口和参数；不依赖 Python 驱动或 Hand SDK |
-| GUI | 现有共享 GUI 包 | 使用同一 ROSIDL；未改 GUI，尚未进行真机 GUI 验收 |
-
-Python 源码的静态契约提取结果为 44 个 Topic、24 个业务 Service；C++ 提供其全部名称和
-类型，并额外提供 `~/interface_support` 以及 SDK 存在的补充状态/命令入口。
-契约测试从源码提取，实际启动 C++ 节点验证图名称、类型和参数；没有导入 Python SDK。
-
-## 命令与服务映射
-
-| 公开接口 | C++ SDK 对应 |
+| 使用场景 | 3.x 接口与处理方式 |
 | --- | --- |
-| command/angles | set_angles / set_percent_angles，按 representation 分派 |
-| command/speeds、accelerations、current_limits、torques_limits、torques、motion_times | 同语义 set 方法，数值通过 capability 校验 |
-| command/stall_detection_times、stall_thresholds、stall_hold_currents | 同语义 set 方法 |
-| command/limit_compensations、position_kp、position_kd、torque_kd | 同语义 set 方法 |
-| get_configured_speeds、get_configured_accelerations、get_current_limits | 对应 SDK 读取方法 |
-| get_torques_limits、get_motion_times、get_limit_compensations | 对应 SDK 读取方法 |
-| get_position_kp、get_position_kd、get_torque_kd | 对应 SDK 读取方法 |
-| set_stall_detection_times、set_stall_thresholds、set_stall_hold_currents | 对应 SDK 命令句柄 |
-| set_limit_compensations、set_position_kp、set_position_kd、set_torque_kd | 对应 SDK 命令句柄 |
-| get_device_info、get_stall_protection | get_device_info / 三个 stall getter（共享读取截止时间） |
-| clear_faults、enable、disable、calibrate、save_parameters | 对应 SDK 离散操作及 CommandHandle |
-| recover | HandDevice::recover，重新校验身份并恢复 polling |
-| command/status | SDK command history，映射 accepted/dispatched/acknowledged/superseded/failed |
+| 识别设备、获取关节顺序 | 订阅 `~/device_info` 获取身份。应用通过 `HandCommandClient.model`、`joint_names` 和 `is_ready()` 获取控制信息 |
+| 获取角度和实测数据 | 读取 `header.stamp`、`unit`、`raw`。需要百分比或物理单位时在消费端显式换算 |
+| 配置加速度、运动时间、限位补偿和控制增益 | 调用对应的 `~/set_*` 服务，用返回的 `command_id` 跟踪异步结果 |
+| 读取配置 | 调用对应的 `~/get_*` 服务。先检查 `success`，再读取响应顶层的数组、单位和时间戳 |
+| 读取触觉 | 先调用 `~/get_sensor_info` 确认传感器顺序、布局和字段，再订阅对应的 `~/state/force_*` |
+| 监控故障 | 查看 `/diagnostics` 中当前节点的故障项。使用 `faults_hz` 设置采样频率 |
+| 测量命令延迟 | 启用 `publish_command_history` 和 `diagnostics_verbose`。默认配置下 `transitions` 为空 |
 
-保留 ROS 中既有拼写 `torques_limits`。14 种命令、9 个 getter、7 个 setter 均保留入口。
-某个型号没有对应能力时返回错误；不将其他型号的操作借用到当前设备。
+## 命令和回执
 
-## 状态、能力及诊断
-
-| 状态接口 | 数据来源与限制 |
-| --- | --- |
-| state/angles | SDK AngleSample；raw/percent/physical_rad、valid/stale/generation |
-| measured_speeds、configured_speeds、configured_accelerations、currents、current_limits、torques_limits、torques、temperatures、faults、voltages、motion_times、limit_compensations、position_kp、position_kd、torque_kd | SDK 对应缓存；只发布新样本或有效性变化 |
-| state/force、force_fn、force_fns、force_ft、force_fts、force_fd、force_fds、force_px | SDK ForceSample/ForceFieldSample；按型号/字段能力可用 |
-| state/tactile、tactile_sensors、normal_force_resultant、stall_protection | SDK 类型化缓存；不从触觉点阵推测合力 |
-| state/fault_statuses | 使用 SDK 各型号的公开故障位定义；保留 raw 和 reserved_bits |
-| capabilities、device_info | 已声明能力和经真实身份验证的 SDK 元数据 |
-| /diagnostics | SDK health/session/命令族/通道指标；缺失指标明确 unknown/NaN |
-| interface_support（新增） | transient local 实现清单；按当前 SDK、型号和已验证协议声明不可用项 |
-
-fault_statuses 对 L6/O6/L20Lite/L20/L30 使用各自 SDK 的定义。O30 仅在协议版本明确为
-0.0.4 时解码；旧协议或未知协议保留 raw，发布 invalid，避免误解码。
-
-## 保留为 mock 或部分实现的功能
-
-| 功能 | 原因 | 调用/读取结果 |
+| 话题 | 消息类型 | 说明 |
 | --- | --- | --- |
-| O20 型号 | 当前 C++ HandDevice 无后端 | 配置返回 unsupported_operation，公开图入口仍存在 |
-| angle_feedback=adaptive / command_feedback_only | SDK facade 无反馈策略控制 | 配置/参数更新失败；query_only 接真实 polling |
-| mailbox_capacity / route_queue_capacity | HandDeviceConfig 无独立 runtime 字段 | 保留兼容默认 256；非默认配置或运行时设置返回 unsupported_operation |
-| recovery_timeout_s | SDK recover 共用 shutdown_timeout，没有独立恢复预算 | 保留兼容默认 2.0；非默认配置/动态设置返回 unsupported_operation |
-| recover 请求短于 SDK shutdown 预算 | SDK recover 无单次超时参数 | success=false，unsupported_operation |
-| transaction_timeout_s=0 | SDK 无 Python 的按协议选默认窗口入口 | 配置返回 unsupported_operation；使用显式正值 |
-| 任意 python-can 插件、未映射 transport/discovery 选项 | 只有 SDK 的原生后端可用 | unsupported_operation，禁止静默忽略 |
-| 扩展身份 reported_side/sensor_variant 等及触觉窗口 flags/component_count | SDK 未公开对应数据 | has/available/元数据保留未知；额外支持清单声明不可用 |
-| SDK 未公开的 bus_errors、pending_rx、utilization、queue_depth、命令反馈样本数/精确来源、逐 force field 实测频率 | 不能从合并计数推测真实值 | 对应诊断 NaN/unknown；支持清单声明不可用 |
-| 当前型号不支持的命令、服务、轮询或状态 | capability 不提供 | 命令/服务/配置明确失败；状态 invalid/stale 并有诊断 |
+| `~/command/angles` | `HandJointCommand` | `representation` 指定百分比或协议原值，`values` 按关节顺序排列 |
+| `~/command/speeds`、`~/command/current_limits` | `HandRawCommand` | 配置速度、电流上限 |
+| `~/command/torques_limits`、`~/command/torques` | `HandRawCommand` | 转矩限制、协议输出或模式原值，含义随型号变化 |
+| `~/command/status` | `HandCommandStatusBatch` | 遍历 `statuses`，检查每条命令的当前阶段和可选阶段历史 |
 
-兼容默认值仅为占位，不代表已调节 SDK 对应容量或预算。普通数据结构字段没有独立返回
-错误的位置，因此使用协议本身的 valid/has/available 标志，并通过 interface_support
-发布不可用原因。Topic 命令拒绝有 FAILED 回执，command_id=0，不生成虚构 SDK ID。
+五种连续命令使用 best effort、深度 1。不同发布者应使用不同的非零 `client_id`，
+通过 `(client_id, user_sequence)` 关联回执。SDK 接纳前拒绝的话题命令返回
+`FAILED` 和 `command_id=0`。服务命令的 `client_id` 为 0，通过 `command_id` 关联。
+`ACK_UNSUPPORTED` 设备的成功终态为 `DISPATCHED`，支持协议确认的命令还需等待
+`ACKNOWLEDGED`。机械到位需要独立检查反馈。
+
+## 28 个业务服务
+
+下表省略各服务名的 `~/` 前缀。命令服务返回 `accepted`，其余服务返回 `success`。
+除 `ConfigureCAN` 外，失败时按 `error_code` 分类。
+
+| 类型 | 服务名 | C++ 行为 |
+| --- | --- | --- |
+| `SetRawValues` | `set_accelerations`、`set_motion_times`、`set_limit_compensations` | 提交原值配置，异步获取结果 |
+| `SetRawValues` | `set_stall_detection_times`、`set_stall_thresholds`、`set_stall_hold_currents` | 提交堵转保护配置 |
+| `SetRawValues` | `set_position_kp`、`set_position_kd`、`set_torque_kd` | 提交控制增益 |
+| `GetRawValues` | `get_configured_speeds`、`get_configured_accelerations`、`get_motion_times` | 按 SDK 的读取方式查询或返回对应缓存 |
+| `GetRawValues` | `get_current_limits`、`get_torques_limits`、`get_limit_compensations` | 返回配置原值，时间戳保留原样本采集时间 |
+| `GetRawValues` | `get_position_kp`、`get_position_kd`、`get_torque_kd` | 按需读取控制增益 |
+| `SubmitCommand` | `clear_faults`、`enable`、`disable`、`calibrate`、`save_parameters` | 提交对应 SDK 操作，请求体为 `{}` |
+| `GetDeviceInfo` | `get_device_info` | 主动读取设备身份和支持的版本信息 |
+| `GetStallProtection` | `get_stall_protection` | 在同一超时预算内读取支持的堵转配置，返回各数组、单位和最早采样时间 |
+| `GetSensorInfo` | `get_sensor_info` | 使用 SDK 能力和当前连接已知的触觉描述，返回 `connection_generation` 和 `sensors`。描述尚未就绪时可返回 `device_not_ready` |
+| `ConfigureCAN` | `can_configuration` | 当前 C++ SDK 未提供设备侧 CAN 配置接口。所有请求均返回 `success=false`，`message` 含 `unsupported_operation` |
+| `Recover` | `recover` | 重新校验身份并恢复轮询。请求的 `timeout_s` 至少等于 `shutdown_timeout_s` |
+
+## 状态、布局和诊断
+
+| 话题 | 消息类型 | 数据语义 |
+| --- | --- | --- |
+| `~/state/angles` | `HandJointState` | SDK 角度原值。按 `HandCommandClient.joint_names` 解释数组 |
+| `~/joint_states` | `sensor_msgs/msg/JointState` | 启动时设置 `publish_joint_states=true` 才启用。仅填采集时间和原始 `position`，消费者需自行换算为弧度 |
+| `~/state/measured_speeds`、`~/state/currents`、`~/state/torques`、`~/state/temperatures`、`~/state/voltages` | `HandStateTelemetry` | 各通道的采样时间、单位和原值，未知单位留空 |
+| `~/state/force_<字段>` | `HandForceField` | 按传感器顺序读取 `sensors[i].raw` 和 `units[i]`。空数组表示无样本，NaN 表示无效点 |
+| `~/state/stall_protection` | `HandStallProtectionState` | `detection_times`、`thresholds`、`hold_currents` 及各自单位。缺失项为空数组 |
+| `~/device_info` | `HandDeviceInfo` | 设备身份，版本字段只含 `text`，未知字符串为空 |
+| `~/_internal/description` | `HandDeviceDescription` | 客户端和 Web 内部使用的关节范围、命令、数据流和传感器布局 |
+| `/diagnostics` | `diagnostic_msgs/msg/DiagnosticArray` | 连接、故障和健康信息。SDK 未提供的指标保留未知值 |
+| `~/interface_support` | `diagnostic_msgs/msg/DiagnosticArray` | C++ 额外提供的接口支持清单，按当前设备和 SDK 判断可用性 |
+
+驱动用 SDK 单调时钟计算样本年龄，再从节点当前 ROS 时间减去这段时长得到采集时间。
+仿真时钟暂停或跳变时，该估算可能与采集时刻的仿真时间不同。
+
+C++ 驱动声明 15 个触觉字段话题。当前 SDK 可按型号提供 `fn`、`fns`、`ft`、`fts`、
+`fd`、`fds`、`px`。另外八个字段 `xyz`、`xs`、`ys`、`zs`、`t`、`x`、`y`、`z`
+缺少 SDK 数据源，相应的 `force_<字段>_hz` 只接受 0。对于没有可用样本的通道，
+驱动不生成占位数据。`force_hz` 与 `force_fn_hz` 或 `force_fns_hz` 不能同时为正。
+
+## 启动与 SDK 限制
+
+- 单手驱动使用 `hand.launch.py`。开启 `discover:=true` 后，激活时只接受唯一匹配的设备。
+  多手驱动使用 `multi_hand.launch.py`，支持发现、保存部署配置和重新绑定。每个物理通道连接一只手。
+- C++ SDK 0.3 支持 L6、O6、L20Lite、L20、L30 和 O30。O20 缺少 C++ 后端。
+  O30 仅在协议版本确认为 0.0.4 时解码故障位。
+- `angle_feedback` 只支持 `query_only`。`transaction_timeout_s` 必须为正数。
+  `protocol` 和 `hop_transport` 保持空字符串，`hop_request_id=-1`、`hop_brs=false`、
+  `o30_tactile_batch_reads=true` 只保留默认配置，SDK 未提供这些覆盖选项。
+- `mailbox_capacity` 和 `route_queue_capacity` 只接受默认值 256。
+  `recovery_timeout_s` 只接受 2.0。SDK 恢复使用 `shutdown_timeout_s`。
+- `linkerbot_hand_ros_cpp.client.HandCommandClient`、`angle_command`、`angle_controller`、
+  `state_monitor` 和 `frequency_benchmark` 仅依赖 ROS 及同包客户端代码。
+  测频工具默认请求详细诊断和命令历史，缺少必需的 SDK 计数器时会报告无法验证。
 
 ## 验证边界
 
-无硬件测试覆盖真实 L6 SDK 的生命周期、协议报文、命令、状态、服务和恢复；六种型号的
-capability/fault 投影及 discovery 配置通过内存测试。ROS 图/launch 测试覆盖全部公开
-名称和类型、动态参数、mock 报错、工具导入、静态容器和启动失败回滚。
-PCAN/SLCAN/MiniCANFD 及各型号的机械动作、断线重连、触觉数据和 GUI 仍需实际设备验证。
+[构建和验证说明](../README.md#验证)中的离线测试使用内存传输、真实 SDK 和无硬件 ROS 节点。
+接口测试从 Python ROS 2 源码提取话题、服务、参数和客户端签名，在独立的 C++ 驱动环境中检查。
+各型号机械动作、适配器连接、断线恢复、实际触觉数据及 Web 联动仍需真机验证。

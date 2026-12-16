@@ -74,6 +74,7 @@ def _build(context):
         executable="hand_node",
         name="linkerbot_hand",
         namespace=LaunchConfiguration("namespace"),
+        ros_arguments=["--log-level", LaunchConfiguration("log_level", default="info")],
         parameters=[LaunchConfiguration("params_file"), overrides],
         output="screen",
     )
@@ -125,6 +126,7 @@ def generate_launch_description():
             OpaqueFunction(function=_capture),
             DeclareLaunchArgument("params_file", default_value=default_config),
             DeclareLaunchArgument("namespace", default_value=""),
+            DeclareLaunchArgument("log_level", default_value="info"),
             DeclareLaunchArgument("autostart", default_value="true"),
             *[
                 DeclareLaunchArgument(name, default_value="")

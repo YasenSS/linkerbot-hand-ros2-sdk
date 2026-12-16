@@ -67,11 +67,20 @@ def _parameters(value, *, discovered=False):
         ("mailbox_capacity", 256),
         ("route_queue_capacity", 256),
         ("recovery_timeout_s", 2.0),
+        ("protocol", ""),
+        ("hop_transport", ""),
+        ("hop_request_id", -1),
+        ("hop_brs", False),
+        ("o30_tactile_batch_reads", True),
     ):
         if name in value and value[name] != default:
             raise ValueError(
                 f"unsupported_operation: no independent SDK field for {name}"
             )
+    for field in ("xyz", "xs", "ys", "zs", "t", "x", "y", "z"):
+        name = f"force_{field}_hz"
+        if value.get(name, 0) != 0:
+            raise ValueError(f"unsupported_operation: no SDK query for {name}")
     if str(value.get("model", "")).lower() == "o20":
         raise ValueError(
             "unsupported_operation: model o20 has no C++ HandDevice backend"
@@ -286,6 +295,10 @@ def build_multi(context, default_config):
             package="linkerbot_hand_ros_cpp",
             executable="hand_container",
             name="linkerbot_hand_container",
+            ros_arguments=[
+                "--log-level",
+                LaunchConfiguration("log_level", default="info").perform(context),
+            ],
             parameters=parameters,
             output="screen",
         )

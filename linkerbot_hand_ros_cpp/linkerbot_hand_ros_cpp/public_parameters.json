@@ -162,5 +162,69 @@
   "discovery_timeout_s": {
     "default": "10.0",
     "type": "float"
+  },
+  "publish_joint_states": {
+    "default": "false",
+    "type": "bool"
+  },
+  "publish_command_history": {
+    "default": "false",
+    "type": "bool"
+  },
+  "protocol": {
+    "default": "",
+    "type": "str"
+  },
+  "hop_transport": {
+    "default": "",
+    "type": "str"
+  },
+  "hop_request_id": {
+    "default": "-1",
+    "type": "int"
+  },
+  "hop_brs": {
+    "default": "false",
+    "type": "bool"
+  },
+  "o30_tactile_batch_reads": {
+    "default": "true",
+    "type": "bool"
+  },
+  "diagnostics_verbose": {
+    "default": "false",
+    "type": "bool"
+  },
+  "force_xyz_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_xs_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_ys_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_zs_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_t_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_x_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_y_hz": {
+    "default": "0.0",
+    "type": "float"
+  },
+  "force_z_hz": {
+    "default": "0.0",
+    "type": "float"
   }
 }

@@ -14,6 +14,7 @@ def generate_launch_description():
     return LaunchDescription(
         [
             DeclareLaunchArgument("config", default_value=""),
+            DeclareLaunchArgument("log_level", default_value="info"),
             DeclareLaunchArgument("discover", default_value="false"),
             DeclareLaunchArgument("channels", default_value=""),
             DeclareLaunchArgument("discovery_config", default_value=""),

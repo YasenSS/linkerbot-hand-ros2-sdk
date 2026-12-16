@@ -1,4 +1,4 @@
-"""Print typed raw and percent angles from a running hand driver."""
+"""Print typed raw angles from a running hand driver."""
 
 from __future__ import annotations
 
@@ -43,18 +43,11 @@ class StateMonitor(Node):
         if now - self._last_print < self._print_interval:
             return
         self._last_print = now
-        if not message.meta.valid:
-            self.get_logger().warning("角度样本当前无效")
-            return
-        values = []
-        for index, name in enumerate(message.joint_names):
-            percent = (
-                f"{message.percent[index]:.2f}%"
-                if message.percent_valid[index]
-                else "unsupported"
-            )
-            values.append(f"{name}=raw:{message.raw[index]:.2f},percent:{percent}")
-        self.get_logger().info(", ".join(values))
+        stamp = message.header.stamp
+        self.get_logger().info(
+            f"stamp={stamp.sec}.{stamp.nanosec:09d} unit={message.unit!r} "
+            f"raw={list(message.raw)}"
+        )
 
 
 def main(args: list[str] | None = None) -> None:

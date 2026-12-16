@@ -38,9 +38,9 @@
 namespace linkerbot_hand_ros_cpp {
     namespace {
         struct Rate {
-            const char *name;
-            hand::TelemetrySemantic semantic;
-            double initial;
+            const char *name{};
+            hand::TelemetrySemantic semantic{};
+            double initial{};
         };
         const std::array<Rate, 14> kRates = {{
             {"angles_hz", hand::TelemetrySemantic::kAngles, 100.0},
@@ -122,6 +122,11 @@ namespace linkerbot_hand_ros_cpp {
         }
         return "not_applicable";
     }
+    // The v3 client sets all field rates atomically. Zero disables fields
+    // absent from this SDK. Never redirect an unsupported request to another query.
+    static constexpr std::array kUnavailableRates{"force_xyz_hz", "force_xs_hz", "force_ys_hz", "force_zs_hz",
+                                                  "force_t_hz",   "force_x_hz",  "force_y_hz",  "force_z_hz"};
+
     void declare_parameters(rclcpp_lifecycle::LifecycleNode &node) {
         // Keep public parameters discoverable. The node callback applies supported
         // live updates and rejects static changes until cleanup.
@@ -130,6 +135,17 @@ namespace linkerbot_hand_ros_cpp {
         auto declare = [&](const std::string &name, const auto &value) {
             node.declare_parameter(name, value, descriptor);
         };
+        declare("publish_joint_states", false);
+        declare("publish_command_history", false);
+        declare("diagnostics_verbose", false);
+        declare("protocol", std::string());
+        declare("hop_transport", std::string());
+        declare("hop_request_id", int64_t(-1));
+        declare("hop_brs", false);
+        declare("o30_tactile_batch_reads", true);
+        for (const auto *rate : kUnavailableRates) {
+            declare(rate, 0.0);
+        }
         declare("transport_json", std::string());
         declare("angle_feedback", std::string("query_only"));
         declare("mailbox_capacity", int64_t(256));
@@ -260,6 +276,11 @@ namespace linkerbot_hand_ros_cpp {
             }
 
             void read_polling() {
+                const auto *const unsupported = std::find_if(kUnavailableRates.begin(), kUnavailableRates.end(),
+                                                             [this](const char *rate) { return number(rate) != 0.0; });
+                if (unsupported != kUnavailableRates.end()) {
+                    throw hand::UnsupportedOperationError(std::string(*unsupported) + ": unsupported by this C++ SDK");
+                }
                 const double fn = number("force_fn_hz");
                 const double force = number("force_hz");
                 if (!std::isfinite(fn) || fn < 0 || fn > 1000 || (fn > 0 && fn < 0.001)) {
@@ -267,6 +288,11 @@ namespace linkerbot_hand_ros_cpp {
                 }
                 if (force > 0 && (fn > 0 || number("force_fns_hz") > 0)) {
                     throw hand::ValidationError("force_hz conflicts with force_fn_hz/force_fns_hz");
+                }
+                for (const auto field : hand::kForceFields) {
+                    const auto key = "force_" + std::string(field) + "_hz";
+                    const auto requested = field == "fn" ? std::max(force, fn) : parameter(key).as_double();
+                    result.force_rates.emplace(field, requested);
                 }
                 for (const auto &rate : kRates) {
                     const auto hz = std::string(rate.name) == "force_hz" ? std::max(force, fn) : number(rate.name);
@@ -283,6 +309,16 @@ namespace linkerbot_hand_ros_cpp {
             }
 
             void read_policy() {
+                result.publish_joint_states = parameter("publish_joint_states").as_bool();
+                result.publish_command_history = parameter("publish_command_history").as_bool();
+                result.diagnostics_verbose = parameter("diagnostics_verbose").as_bool();
+                if (!text("protocol").empty() || !text("hop_transport").empty() ||
+                    parameter("hop_request_id").as_int() != -1 || parameter("hop_brs").as_bool()) {
+                    throw hand::UnsupportedOperationError("C++ SDK does not expose protocol or HOP overrides");
+                }
+                if (!parameter("o30_tactile_batch_reads").as_bool()) {
+                    throw hand::UnsupportedOperationError("C++ SDK does not expose o30_tactile_batch_reads");
+                }
                 result.transport_json = text("transport_json");
                 result.angle_feedback = text("angle_feedback");
                 if (result.angle_feedback != "query_only") {
@@ -614,7 +650,8 @@ namespace linkerbot_hand_ros_cpp {
     }
     bool dynamic_parameter(const std::string &name) {
         if (name == "publish_rate_hz" || name == "diagnostic_rate_hz" || name == "angle_feedback" ||
-            name == "force_fn_hz") {
+            name == "force_fn_hz" || name == "publish_command_history" || name == "diagnostics_verbose" ||
+            std::find(kUnavailableRates.begin(), kUnavailableRates.end(), name) != kUnavailableRates.end()) {
             return true;
         }
         return std::any_of(kRates.begin(), kRates.end(), [&](const Rate &rate) { return name == rate.name; });

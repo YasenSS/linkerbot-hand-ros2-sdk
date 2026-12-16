@@ -2,6 +2,7 @@
 
 #include <linkerbot/hand/api/device.hpp>
 #include <linkerbot/hand/discovery.hpp>
+#include <map>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 
 namespace linkerbot_hand_ros_cpp {
@@ -12,10 +13,14 @@ namespace linkerbot_hand_ros_cpp {
         hand::HandRuntimeConfig runtime;
         hand::DiscoveryConfig discovery;
         bool discover = false;
+        bool publish_joint_states = false;
+        bool publish_command_history = false;
+        bool diagnostics_verbose = false;
         double publish_rate_hz = 100.0;
         double diagnostic_rate_hz = 1.0;
         size_t max_tracked_commands = 1024;
         hand::PollingPlan polling;
+        std::map<std::string, double> force_rates;
         std::string transport_json;
         std::string angle_feedback = "query_only";
         bool auto_reconnect = false;

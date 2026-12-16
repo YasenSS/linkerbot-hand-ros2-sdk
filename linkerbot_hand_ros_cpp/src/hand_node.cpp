@@ -27,22 +27,20 @@
 #include <ios>
 #include <iterator>
 #include <limits>
-#include <linkerbot_hand_msgs/msg/hand_capabilities.hpp>
 #include <linkerbot_hand_msgs/msg/hand_command_status.hpp>
 #include <linkerbot_hand_msgs/msg/hand_command_status_batch.hpp>
+#include <linkerbot_hand_msgs/msg/hand_device_description.hpp>
 #include <linkerbot_hand_msgs/msg/hand_device_info.hpp>
-#include <linkerbot_hand_msgs/msg/hand_fault_status_state.hpp>
 #include <linkerbot_hand_msgs/msg/hand_force_field.hpp>
 #include <linkerbot_hand_msgs/msg/hand_joint_command.hpp>
 #include <linkerbot_hand_msgs/msg/hand_joint_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_normal_force_resultant.hpp>
 #include <linkerbot_hand_msgs/msg/hand_raw_command.hpp>
 #include <linkerbot_hand_msgs/msg/hand_stall_protection_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_sensor_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_tactile_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_telemetry.hpp>
+#include <linkerbot_hand_msgs/msg/hand_state_telemetry.hpp>
+#include <linkerbot_hand_msgs/srv/configure_can.hpp>
 #include <linkerbot_hand_msgs/srv/get_device_info.hpp>
 #include <linkerbot_hand_msgs/srv/get_raw_values.hpp>
+#include <linkerbot_hand_msgs/srv/get_sensor_info.hpp>
 #include <linkerbot_hand_msgs/srv/get_stall_protection.hpp>
 #include <linkerbot_hand_msgs/srv/recover.hpp>
 #include <linkerbot_hand_msgs/srv/set_raw_values.hpp>
@@ -66,12 +64,12 @@
 #include <rclcpp/timer.hpp>
 #include <rclcpp_lifecycle/lifecycle_node.hpp>
 #include <rclcpp_lifecycle/state.hpp>
+#include <sensor_msgs/msg/joint_state.hpp>
 #include <shared_mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -103,62 +101,29 @@ namespace linkerbot_hand_ros_cpp {
         std::vector<rclcpp::ServiceBase::SharedPtr> services;
 
         template <typename T> using Publisher = typename rclcpp::Publisher<T>::SharedPtr;
-        Publisher<msg::HandCapabilities> capabilities_pub;
+        Publisher<msg::HandDeviceDescription> description_pub;
         Publisher<msg::HandDeviceInfo> info_pub;
         Publisher<msg::HandJointState> angles_pub;
-        Publisher<msg::HandFaultStatusState> fault_status_pub;
+        Publisher<sensor_msgs::msg::JointState> joint_states_pub;
         Publisher<diagnostic_msgs::msg::DiagnosticArray> support_pub;
         Publisher<msg::HandCommandStatusBatch> status_pub;
         Publisher<diagnostic_msgs::msg::DiagnosticArray> diagnostic_pub;
-        std::map<hand::TelemetrySemantic, Publisher<msg::HandTelemetry>> telemetry_pubs;
+        std::map<hand::TelemetrySemantic, Publisher<msg::HandStateTelemetry>> telemetry_pubs;
         std::map<std::string, Publisher<msg::HandForceField>> field_pubs;
-        Publisher<msg::HandTelemetry> force_pub;
-        Publisher<msg::HandTactileState> tactile_pub;
-        Publisher<msg::HandTactileSensorState> sensors_pub;
-        Publisher<msg::HandNormalForceResultant> normal_pub;
         Publisher<msg::HandStallProtectionState> stall_pub;
-        std::optional<msg::HandCapabilities> published_capabilities;
+        std::optional<msg::HandDeviceDescription> published_description;
         uint64_t published_identity_generation = 0;
         std::optional<std::chrono::steady_clock::time_point> published_identity_timestamp;
-        using Signature =
-            std::tuple<uint64_t, uint64_t, bool, bool, bool, hand::TelemetryValueOrigin, hand::TelemetryDelivery>;
+        // v3 publishes each acquisition once, keyed by connection and SDK sequence.
+        using Signature = std::pair<uint64_t, uint64_t>;
         std::map<std::string, Signature> published;
-        struct MockPublication {
-            size_t subscribers{};
-            uint64_t generation{};
-            std::chrono::steady_clock::time_point last;
-        };
-        std::map<std::string, MockPublication> mocked;
-
-        template <typename T>
-        void unavailable_state(const std::string &name, const Publisher<T> &pub, const T &message, bool supported,
-                               uint64_t generation) {
-            const auto count = pub->get_subscription_count();
-            if (supported || !count) {
-                mocked.erase(name);
-                return;
-            }
-            const auto now = std::chrono::steady_clock::now();
-            const auto previous = mocked.find(name);
-            // Best-effort state is volatile. Repeat the SAME unavailable sample at a
-            // bounded rate so late subscribers and dropped DDS packets can observe it.
-            if (previous != mocked.end() && previous->second.subscribers == count &&
-                previous->second.generation == generation && now - previous->second.last < 1s) {
-                return;
-            }
-            pub->publish(message);
-            if (previous == mocked.end() || previous->second.generation != generation) {
-                report(hand::UnsupportedOperationError("state/" + name + ": no SDK/model projection"));
-            }
-            mocked[name] = {count, generation, now};
-        }
 
         struct Tracked {
             hand::CommandHandle handle;
-            uint64_t client_id;
-            uint64_t sequence;
+            uint64_t client_id{};
+            uint64_t sequence{};
             builtin_interfaces::msg::Time published, received;
-            size_t history_size = 0;
+            uint8_t last_stage = 0;
             uint64_t sent_frames = 0;
         };
         std::mutex tracker_mutex;
@@ -187,7 +152,12 @@ namespace linkerbot_hand_ros_cpp {
                 // Allocate replacement ROS timers before changing the SDK. If allocation
                 // fails, both the previous SDK plan and ROS configuration remain intact.
                 auto next_timers = configured ? make_timers(next) : TimerPair{};
-                if (active && device) {
+                const bool changes_polling =
+                    !std::equal(config.polling.begin(), config.polling.end(), next.polling.begin(), next.polling.end(),
+                                [](const auto &lhs, const auto &rhs) {
+                                    return lhs.semantic == rhs.semantic && lhs.interval == rhs.interval;
+                                });
+                if (active && device && changes_polling) {
                     validate_polling(next.polling, device->get_capabilities());
                     device->stop_polling();
                     try {
@@ -269,8 +239,7 @@ namespace linkerbot_hand_ros_cpp {
                             try {
                                 device->recover();
                                 published.clear();
-                                mocked.clear();
-                                published_capabilities.reset();
+                                published_description.reset();
                                 metadata_publish();
                                 support_status();
                                 clear_error();
@@ -293,7 +262,7 @@ namespace linkerbot_hand_ros_cpp {
         explicit Impl(HandNode &owner, DeviceFactory make) : node(owner), factory(std::move(make)) {
             state_group = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
             management_group = node.create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
-            capabilities_pub = publisher<msg::HandCapabilities>("~/capabilities", metadata_qos());
+            description_pub = publisher<msg::HandDeviceDescription>("~/_internal/description", metadata_qos());
             info_pub = publisher<msg::HandDeviceInfo>("~/device_info", metadata_qos());
             status_pub = publisher<msg::HandCommandStatusBatch>("~/command/status", status_qos());
             diagnostic_pub = publisher<diagnostic_msgs::msg::DiagnosticArray>("/diagnostics", rclcpp::QoS(10));
@@ -371,23 +340,28 @@ namespace linkerbot_hand_ros_cpp {
             return id;
         }
         void metadata_publish() {
-            if (!device) {
-                return;
+            // The SDK only permits get_snapshot() while open. Configuration and
+            // shutdown still publish the declared, unverified description.
+            if (device) {
+                metadata_publish(device->get_capabilities(), nullptr);
             }
-            const auto caps = device->get_capabilities();
+        }
+        void metadata_publish(const hand::DeviceCapabilities &caps, const hand::HandSnapshot *snapshot) {
             const auto identity = device->get_identity();
-            auto message = capabilities(caps, identity);
+            const auto health = device->get_health();
+            const auto *force = snapshot != nullptr ? current_force(*snapshot, health.connection_generation) : nullptr;
+            auto message = device_description(caps, identity, health.connection_generation, force);
+            message.verified = message.verified && health.connected() && health.identity_verified;
             // Compare all projected identity/descriptor fields, including changes
             // observed after activation, without serializing on the polling path.
-            if (!published_capabilities || message != *published_capabilities) {
-                capabilities_pub->publish(message);
-                published_capabilities = std::move(message);
+            if (!published_description || message != *published_description) {
+                description_pub->publish(message);
+                published_description = std::move(message);
                 support_status();
             }
-            const auto health = device->get_health();
             if (identity && (health.connection_generation != published_identity_generation ||
                              published_identity_timestamp != identity->timestamp)) {
-                info_pub->publish(device_info(*identity, node.now(), health.connection_generation));
+                info_pub->publish(device_info(*identity));
                 published_identity_generation = health.connection_generation;
                 published_identity_timestamp = identity->timestamp;
             }
@@ -408,18 +382,32 @@ namespace linkerbot_hand_ros_cpp {
             batch.statuses.push_back(std::move(status));
             status_pub->publish(batch);
         }
-        bool operation_supported(const char *name, const std::optional<hand::DeviceCapabilities> &caps) const {
-            const auto wire = caps ? std::optional<msg::HandCapabilities>(capabilities(*caps, {})) : std::nullopt;
-            return std::string(name) == "recover"
-                       ? bool(device)
-                       : wire &&
-                             ((std::string(name) == "get_device_info" && wire->operations.read_device_info) ||
-                              (std::string(name) == "get_stall_protection" && wire->operations.read_stall_protection) ||
-                              (std::string(name) == "clear_faults" && wire->operations.clear_faults) ||
-                              (std::string(name) == "enable" && wire->operations.enable) ||
-                              (std::string(name) == "disable" && wire->operations.disable) ||
-                              (std::string(name) == "calibrate" && wire->operations.calibrate) ||
-                              (std::string(name) == "save_parameters" && wire->operations.save_parameters));
+        static const hand::ForceSample *current_force(const hand::HandSnapshot &snapshot, uint64_t generation) {
+            if (!snapshot.force || !usable(snapshot.force->meta, generation)) {
+                return nullptr;
+            }
+            return &*snapshot.force;
+        }
+        static bool has_sensor_info(const hand::DeviceCapabilities &caps) {
+            const auto fields = caps.force_fields();
+            return std::any_of(fields.begin(), fields.end(),
+                               [](const auto &field) { return field.query_channel.has_value(); });
+        }
+        [[nodiscard]] bool operation_supported(std::string_view name,
+                                               const std::optional<hand::DeviceCapabilities> &caps) const {
+            if (name == "recover") {
+                return bool(device);
+            }
+            if (!caps) {
+                return false;
+            }
+            const auto &operations = caps->operations;
+            return (name == "get_device_info" && operations.read_device_info) ||
+                   (name == "get_sensor_info" && has_sensor_info(*caps)) ||
+                   (name == "get_stall_protection" && state_supported("stall_protection", *caps)) ||
+                   (name == "clear_faults" && operations.clear_faults) || (name == "enable" && operations.enable) ||
+                   (name == "disable" && operations.disable) || (name == "calibrate" && operations.calibrate) ||
+                   (name == "save_parameters" && operations.save_parameters);
         }
         void support_status() {
             diagnostic_msgs::msg::DiagnosticArray array;
@@ -438,34 +426,27 @@ namespace linkerbot_hand_ros_cpp {
                       "current SDK/model has no command implementation");
             }
             for (auto semantic : kStateInterfaces) {
-                entry("state/" + semantic_name(semantic),
-                      caps && state_supported(semantic_name(semantic), *caps, device->get_identity()),
+                entry("state/" + semantic_name(semantic), caps && state_supported(semantic_name(semantic), *caps),
                       "current SDK/model exposes no telemetry projection");
             }
             for (auto semantic : kGetterInterfaces) {
                 entry("get_" + semantic_name(semantic), caps && caps->supports(semantic),
                       "current SDK/model exposes no getter");
             }
-            for (const auto *name : {"get_device_info", "recover", "get_stall_protection", "clear_faults", "enable",
-                                     "disable", "calibrate", "save_parameters"}) {
+            for (const auto *name :
+                 {"get_device_info", "get_sensor_info", "can_configuration", "recover", "get_stall_protection",
+                  "clear_faults", "enable", "disable", "calibrate", "save_parameters"}) {
                 const bool supported = operation_supported(name, caps);
                 entry(name, supported, "current SDK/model does not support this operation");
             }
-            {
-                for (const auto *name :
-                     {"fault_statuses", "tactile", "tactile_sensors", "normal_force_resultant", "stall_protection"}) {
-                    entry("state/" + std::string(name), caps && state_supported(name, *caps, device->get_identity()),
-                          "no SDK/model projection or verified protocol definition");
-                }
-                for (const auto &field : field_pubs) {
-                    entry("state/force_" + field.first, caps && state_supported("force_" + field.first, *caps),
-                          "no SDK/model force field");
-                }
+            entry("state/angles", caps && state_supported("angles", *caps), "no SDK/model angle state");
+            entry("state/stall_protection", caps && state_supported("stall_protection", *caps),
+                  "no SDK/model stall protection");
+            for (const auto &field : field_pubs) {
+                entry("state/force_" + field.first, caps && state_supported("force_" + field.first, *caps),
+                      "no SDK/model force field");
             }
-            for (auto semantic : {hand::CommandSemantic::kStallDetectionTimes, hand::CommandSemantic::kStallThresholds,
-                                  hand::CommandSemantic::kStallHoldCurrents, hand::CommandSemantic::kLimitCompensations,
-                                  hand::CommandSemantic::kPositionKp, hand::CommandSemantic::kPositionKd,
-                                  hand::CommandSemantic::kTorqueKd}) {
+            for (auto semantic : kSetterInterfaces) {
                 entry("set_" + semantic_name(semantic), caps && caps->supports(semantic), "no SDK/model setter");
             }
             for (const auto *name :
@@ -473,8 +454,7 @@ namespace linkerbot_hand_ros_cpp {
                   "parameter/route_queue_capacity", "parameter/recovery_timeout_s", "model/o20",
                   "identity/extended_fields", "tactile/descriptor_window_flags", "diagnostics/transport_bus_errors",
                   "diagnostics/transport_pending_rx", "diagnostics/transport_estimated_utilization",
-                  "diagnostics/discrete_queue_depth", "diagnostics/channel_command_feedback_samples",
-                  "diagnostics/channel_origin", "diagnostics/force_field_rates"}) {
+                  "diagnostics/discrete_queue_depth", "diagnostics/channel_origin", "diagnostics/force_field_rates"}) {
                 entry(name, false, "SDK 0.3 has no corresponding public data/control interface");
             }
             support_pub->publish(array);
@@ -520,29 +500,24 @@ namespace linkerbot_hand_ros_cpp {
                                    semantic_name(semantic));
                         }
                     }));
-                if (semantic == hand::CommandSemantic::kStallDetectionTimes ||
-                    semantic == hand::CommandSemantic::kStallThresholds ||
-                    semantic == hand::CommandSemantic::kStallHoldCurrents ||
-                    semantic == hand::CommandSemantic::kLimitCompensations ||
-                    semantic == hand::CommandSemantic::kPositionKp || semantic == hand::CommandSemantic::kPositionKd ||
-                    semantic == hand::CommandSemantic::kTorqueKd) {
-                    service<srv::SetRawValues>("~/set_" + name, [this, semantic](const auto &request, auto &response) {
+            }
+            for (auto semantic : kSetterInterfaces) {
+                service<srv::SetRawValues>(
+                    "~/set_" + semantic_name(semantic), [this, semantic](const auto &request, auto &response) {
                         response.command_id =
                             track([&] { return submit_raw(*device, semantic, request.raw); }, 0, request.user_sequence);
                         response.accepted = true;
                         response.message = "command accepted; delivery is asynchronous";
                     });
-                }
             }
         }
         void create_raw_interfaces() {
             angles_pub = publisher<msg::HandJointState>("~/state/angles", state_qos());
-            for (auto semantic : kStateInterfaces) {
-                if (semantic != hand::TelemetrySemantic::kForce) {
-                    telemetry_pubs.emplace(
-                        semantic, publisher<msg::HandTelemetry>("~/state/" + semantic_name(semantic), state_qos()));
-                }
-            }
+            std::transform(kStateInterfaces.begin(), kStateInterfaces.end(),
+                           std::inserter(telemetry_pubs, telemetry_pubs.end()), [this](auto semantic) {
+                               return std::make_pair(semantic, publisher<msg::HandStateTelemetry>(
+                                                                   "~/state/" + semantic_name(semantic), state_qos()));
+                           });
             for (auto semantic : kGetterInterfaces) {
                 service<srv::GetRawValues>(
                     "~/get_" + semantic_name(semantic), [this, semantic](const auto &request, auto &response) {
@@ -553,36 +528,37 @@ namespace linkerbot_hand_ros_cpp {
                                                                   ": current SDK/model exposes no getter");
                         }
                         const auto sample = read_raw(*device, semantic, timeout(request.timeout_s));
-                        response.state = telemetry(sample, *capability, node.now());
+                        if (!usable(sample.meta, device->get_health().connection_generation)) {
+                            throw hand::DeviceNotReadyError("no valid sample for the current connection");
+                        }
+                        auto value = telemetry(sample, *capability, node.now());
+                        response.header = value.header;
+                        response.unit = std::move(value.unit);
+                        response.raw = std::move(value.raw);
                         response.success = true;
-                        response.message = "read completed; inspect sample origin and freshness";
+                        response.message = "read completed";
                     });
             }
         }
         void create_sensor_interfaces() {
-            force_pub = publisher<msg::HandTelemetry>("~/state/force", state_qos());
-            tactile_pub = publisher<msg::HandTactileState>("~/state/tactile", state_qos());
-            sensors_pub = publisher<msg::HandTactileSensorState>("~/state/tactile_sensors", state_qos());
-            normal_pub = publisher<msg::HandNormalForceResultant>("~/state/normal_force_resultant", state_qos());
-            fault_status_pub = publisher<msg::HandFaultStatusState>("~/state/fault_statuses", state_qos());
-            for (const auto name : hand::kForceFields) {
-                field_pubs.emplace(std::string(name),
-                                   publisher<msg::HandForceField>("~/state/force_" + std::string(name), state_qos()));
-            }
-            stall_pub = publisher<msg::HandStallProtectionState>("~/state/stall_protection", state_qos());
+            std::transform(kForceInterfaces.begin(), kForceInterfaces.end(),
+                           std::inserter(field_pubs, field_pubs.end()), [this](const std::string &name) {
+                               return std::make_pair(
+                                   name, publisher<msg::HandForceField>("~/state/force_" + name, state_qos()));
+                           });
+            stall_pub = publisher<msg::HandStallProtectionState>("~/state/stall_protection", metadata_qos());
             service<srv::GetStallProtection>("~/get_stall_protection", [this](const auto &request, auto &response) {
                 const auto caps = device->get_capabilities();
-                for (auto semantic :
-                     {hand::TelemetrySemantic::kStallDetectionTimes, hand::TelemetrySemantic::kStallThresholds,
-                      hand::TelemetrySemantic::kStallHoldCurrents}) {
-                    if (!caps.supports(semantic)) {
-                        throw hand::UnsupportedOperationError("SDK/model does not expose complete stall protection");
-                    }
+                if (!state_supported("stall_protection", caps)) {
+                    throw hand::UnsupportedOperationError("SDK/model does not expose stall protection");
                 }
                 const auto deadline = std::chrono::steady_clock::now() + timeout(request.timeout_s);
                 for (auto semantic :
                      {hand::TelemetrySemantic::kStallDetectionTimes, hand::TelemetrySemantic::kStallThresholds,
                       hand::TelemetrySemantic::kStallHoldCurrents}) {
+                    if (!caps.supports(semantic)) {
+                        continue;
+                    }
                     const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                         deadline - std::chrono::steady_clock::now());
                     if (remaining <= 0ms) {
@@ -590,12 +566,39 @@ namespace linkerbot_hand_ros_cpp {
                     }
                     (void)read_raw(*device, semantic, remaining);
                 }
-                response.state = stall_message(device->get_snapshot(), caps);
+                auto state = stall_message(device->get_snapshot(), caps, node.now());
+                if (!state) {
+                    throw hand::DeviceNotReadyError("stall protection cache is incomplete");
+                }
+                response.header = state->header;
+                response.detection_times = std::move(state->detection_times);
+                response.detection_times_unit = std::move(state->detection_times_unit);
+                response.thresholds = std::move(state->thresholds);
+                response.thresholds_unit = std::move(state->thresholds_unit);
+                response.hold_currents = std::move(state->hold_currents);
+                response.hold_currents_unit = std::move(state->hold_currents_unit);
+                response.success = true;
+            });
+            service<srv::GetSensorInfo>("~/get_sensor_info", [this](const auto &request, auto &response) {
+                (void)timeout(request.timeout_s);
+                const auto generation = device->get_health().connection_generation;
+                const auto caps = device->get_capabilities();
+                if (!has_sensor_info(caps)) {
+                    throw hand::UnsupportedOperationError("SDK/model has no tactile queries");
+                }
+                const auto snapshot = device->get_snapshot();
+                response.sensors = sensor_info(caps, current_force(snapshot, generation));
+                if (response.sensors.empty()) {
+                    throw hand::DeviceNotReadyError("sensor descriptors are not available yet");
+                }
+                response.connection_generation = generation;
                 response.success = true;
             });
             service<srv::GetDeviceInfo>("~/get_device_info", [this](const auto &request, auto &response) {
-                const auto identity = device->get_device_info(timeout(request.timeout_s));
-                response.info = device_info(identity, node.now(), device->get_health().connection_generation);
+                // get_device_info() reopens SDK admission and cancels in-flight requests.
+                // v3 reads identity without interrupting the current polling session.
+                const auto identity = device->refresh_device_info(timeout(request.timeout_s));
+                response.info = device_info(identity);
                 response.success = true;
             });
         }
@@ -626,6 +629,16 @@ namespace linkerbot_hand_ros_cpp {
                     response.message = "command accepted; delivery is asynchronous";
                 });
             }
+            // The paired 0.3 SDK cannot read or verify device-side CAN settings.
+            // Do not infer those settings from the host adapter configuration.
+            services.push_back(node.create_service<srv::ConfigureCAN>(
+                "~/can_configuration",
+                [](const std::shared_ptr<srv::ConfigureCAN::Request> &,
+                   const std::shared_ptr<srv::ConfigureCAN::Response> &response) {
+                    response->success = false;
+                    response->message = "unsupported_operation: C++ SDK has no device CAN configuration API";
+                },
+                service_qos(), management_group));
             services.push_back(node.create_service<srv::Recover>(
                 "~/recover",
                 [this](const std::shared_ptr<srv::Recover::Request> &request,
@@ -643,8 +656,7 @@ namespace linkerbot_hand_ros_cpp {
                         }
                         device->recover();
                         published.clear();
-                        mocked.clear();
-                        published_capabilities.reset();
+                        published_description.reset();
                         metadata_publish();
                         support_status();
                         response->success = true;
@@ -667,37 +679,42 @@ namespace linkerbot_hand_ros_cpp {
             interfaces_created = true;
             support_status();
         }
-        msg::HandStallProtectionState stall_message(const hand::HandSnapshot &snapshot,
-                                                    const hand::DeviceCapabilities &caps) {
+        static bool usable(const hand::SampleMeta &meta, uint64_t generation) {
+            return meta.valid && meta.collected_at && meta.connection_generation == generation;
+        }
+        static std::optional<msg::HandStallProtectionState> stall_message(const hand::HandSnapshot &snapshot,
+                                                                          const hand::DeviceCapabilities &caps,
+                                                                          const rclcpp::Time &now) {
             msg::HandStallProtectionState result;
-            const auto unavailable =
-                metadata(hand::SampleMeta::unavailable(device ? device->get_health().connection_generation
-                                                              : snapshot.connection_generation),
-                         node.now());
-            result.detection_times.meta = unavailable;
-            result.thresholds.meta = unavailable;
-            result.hold_currents.meta = unavailable;
-            result.detection_times.semantic = "stall_detection_times";
-            result.thresholds.semantic = "stall_thresholds";
-            result.hold_currents.semantic = "stall_hold_currents";
-            auto convert = [&](const auto &sample, hand::TelemetrySemantic semantic, msg::HandTelemetry &target) {
-                if (sample) {
-                    if (const auto *capability = caps.telemetry_channel(semantic)) {
-                        target = telemetry(*sample, *capability, node.now());
-                    }
+            auto oldest = std::chrono::steady_clock::time_point::max();
+            auto convert = [&](const auto &sample, hand::TelemetrySemantic semantic, auto &raw, auto &unit) {
+                const auto *cap = caps.telemetry_channel(semantic);
+                if (!cap || !sample || !usable(sample->meta, snapshot.connection_generation)) {
+                    return false;
                 }
+                auto state = telemetry(*sample, *cap, now);
+                raw = std::move(state.raw);
+                unit = std::move(state.unit);
+                oldest = std::min(oldest, *sample->meta.collected_at);
+                return true;
             };
-            convert(snapshot.stall_detection_times, hand::TelemetrySemantic::kStallDetectionTimes,
-                    result.detection_times);
-            convert(snapshot.stall_thresholds, hand::TelemetrySemantic::kStallThresholds, result.thresholds);
-            convert(snapshot.stall_hold_currents, hand::TelemetrySemantic::kStallHoldCurrents, result.hold_currents);
-            result.channel_names = result.detection_times.channel_names;
+            if (!convert(snapshot.stall_detection_times, hand::TelemetrySemantic::kStallDetectionTimes,
+                         result.detection_times, result.detection_times_unit) ||
+                !convert(snapshot.stall_hold_currents, hand::TelemetrySemantic::kStallHoldCurrents,
+                         result.hold_currents, result.hold_currents_unit) ||
+                (caps.supports(hand::TelemetrySemantic::kStallThresholds) &&
+                 !convert(snapshot.stall_thresholds, hand::TelemetrySemantic::kStallThresholds, result.thresholds,
+                          result.thresholds_unit))) {
+                return std::nullopt;
+            }
+            result.header.stamp = project_time(oldest, now);
             return result;
         }
-        bool changed(const std::string &key, const hand::SampleMeta &meta) {
-            const Signature signature{meta.sequence, meta.connection_generation, meta.valid,
-                                      meta.stale,    meta.within_declared_range, meta.origin,
-                                      meta.delivery};
+        bool changed(const std::string &key, const hand::SampleMeta &meta, uint64_t generation) {
+            if (!usable(meta, generation)) {
+                return false;
+            }
+            const Signature signature{generation, meta.sequence};
             const auto found = published.find(key);
             if (found != published.end() && found->second == signature) {
                 return false;
@@ -715,8 +732,8 @@ namespace linkerbot_hand_ros_cpp {
                 }
             };
             for (auto it = tracked.begin(); it != tracked.end();) {
-                auto message =
-                    command_status(it->handle, {it->client_id, it->sequence, it->published, it->received}, node.now());
+                auto message = command_status(it->handle, {it->client_id, it->sequence, it->published, it->received},
+                                              node.now(), config.publish_command_history);
                 // Use the same history snapshot for change detection and terminality,
                 // otherwise an ACK arriving between reads could be silently discarded.
                 const bool done = message.stage == msg::HandCommandStatus::STAGE_FAILED ||
@@ -724,8 +741,8 @@ namespace linkerbot_hand_ros_cpp {
                                   message.stage == msg::HandCommandStatus::STAGE_ACKNOWLEDGED ||
                                   (message.stage == msg::HandCommandStatus::STAGE_DISPATCHED &&
                                    it->handle.ack_expectation() == hand::AckExpectation::kNone);
-                if (message.transitions.size() != it->history_size || message.sent_frames != it->sent_frames) {
-                    it->history_size = message.transitions.size();
+                if (message.stage != it->last_stage || message.sent_frames != it->sent_frames) {
+                    it->last_stage = message.stage;
                     it->sent_frames = message.sent_frames;
                     batch.statuses.push_back(std::move(message));
                     if (batch.statuses.size() == 512) {
@@ -740,161 +757,61 @@ namespace linkerbot_hand_ros_cpp {
             }
             flush();
         }
-        void publish_missing_states(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
-                                    const rclcpp::Time &now) {
-            // An empty SDK snapshot can precede the first telemetry sample. Health
-            // still identifies the active connection generation for mock messages.
-            const auto generation = device->get_health().connection_generation;
-            const auto unavailable = hand::SampleMeta::unavailable(generation);
-            auto unsupported = [&](const std::string &name) {
-                return !state_supported(name, caps, device->get_identity());
-            };
-            msg::HandFaultStatusState missing_faults;
-            missing_faults.meta = metadata(unavailable, now);
-            if (snapshot.faults && unsupported("fault_statuses")) {
-                missing_faults = fault_statuses(*snapshot.faults, caps, device->get_identity(), now);
-            }
-            unavailable_state("fault_statuses", fault_status_pub, missing_faults, !unsupported("fault_statuses"),
-                              generation);
-            for (const auto &item : telemetry_pubs) {
-                msg::HandTelemetry message;
-                message.semantic = semantic_name(item.first);
-                message.meta = metadata(unavailable, now);
-                unavailable_state(message.semantic, item.second, message, caps.supports(item.first), generation);
-            }
-            msg::HandTelemetry missing_force;
-            missing_force.semantic = "force";
-            missing_force.meta = metadata(unavailable, now);
-            unavailable_state("force", force_pub, missing_force, !unsupported("force"), generation);
-            msg::HandTactileState missing_tactile;
-            missing_tactile.meta = metadata(unavailable, now);
-            unavailable_state("tactile", tactile_pub, missing_tactile, !unsupported("tactile"), generation);
-            msg::HandTactileSensorState missing_sensors;
-            missing_sensors.meta = metadata(unavailable, now);
-            unavailable_state("tactile_sensors", sensors_pub, missing_sensors, !unsupported("tactile_sensors"),
-                              generation);
-            msg::HandNormalForceResultant missing_normal;
-            missing_normal.meta = metadata(unavailable, now);
-            unavailable_state("normal_force_resultant", normal_pub, missing_normal,
-                              !unsupported("normal_force_resultant"), generation);
-            for (const auto &item : field_pubs) {
-                msg::HandForceField message;
-                message.name = item.first;
-                message.meta = metadata(unavailable, now);
-                const bool observed =
-                    snapshot.force && std::any_of(snapshot.force->fields.begin(), snapshot.force->fields.end(),
-                                                  [&](const auto &field) { return field.name == item.first; });
-                unavailable_state("force_" + item.first, item.second, message,
-                                  observed || !unsupported("force_" + item.first), generation);
-            }
-            unavailable_state("stall_protection", stall_pub, stall_message(snapshot, caps),
-                              !unsupported("stall_protection"), generation);
-        }
         void publish_joint_samples(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
                                    const rclcpp::Time &now) {
-            if (snapshot.angles && angles_pub &&
+            const auto generation = snapshot.connection_generation;
+            if (snapshot.angles &&
                 (config.angle_feedback != "query_only" ||
                  snapshot.angles->meta.delivery != hand::TelemetryDelivery::kCommandResponse) &&
-                changed("angles", snapshot.angles->meta)) {
-                angles_pub->publish(angles(*snapshot.angles, caps, now));
+                changed("angles", snapshot.angles->meta, generation)) {
+                const auto value = angles(*snapshot.angles, caps, now);
+                angles_pub->publish(value);
+                if (joint_states_pub) {
+                    sensor_msgs::msg::JointState joints;
+                    joints.header = value.header;
+                    // v3 mirrors raw positions. The driver does not infer radians.
+                    joints.position = value.raw;
+                    joint_states_pub->publish(joints);
+                }
             }
             auto raw = [&](const auto &sample, hand::TelemetrySemantic semantic) {
-                const auto pub = telemetry_pubs.find(semantic);
                 const auto *cap = caps.telemetry_channel(semantic);
-                if (sample && cap && pub != telemetry_pubs.end() && changed(semantic_name(semantic), sample->meta)) {
-                    pub->second->publish(telemetry(*sample, *cap, now));
+                if (sample && cap && changed(semantic_name(semantic), sample->meta, generation)) {
+                    telemetry_pubs.at(semantic)->publish(telemetry(*sample, *cap, now));
                 }
             };
             raw(snapshot.measured_speeds, hand::TelemetrySemantic::kMeasuredSpeeds);
-            raw(snapshot.configured_speeds, hand::TelemetrySemantic::kConfiguredSpeeds);
-            raw(snapshot.configured_accelerations, hand::TelemetrySemantic::kConfiguredAccelerations);
             raw(snapshot.currents, hand::TelemetrySemantic::kCurrents);
-            raw(snapshot.current_limits, hand::TelemetrySemantic::kCurrentLimits);
-            raw(snapshot.position_kp, hand::TelemetrySemantic::kPositionKp);
-            raw(snapshot.position_kd, hand::TelemetrySemantic::kPositionKd);
-            raw(snapshot.torque_kd, hand::TelemetrySemantic::kTorqueKd);
             raw(snapshot.torques, hand::TelemetrySemantic::kTorques);
-            raw(snapshot.torque_limits, hand::TelemetrySemantic::kTorqueLimits);
             raw(snapshot.temperatures, hand::TelemetrySemantic::kTemperatures);
             raw(snapshot.voltages, hand::TelemetrySemantic::kVoltages);
-            raw(snapshot.motion_times, hand::TelemetrySemantic::kMotionTimes);
-            raw(snapshot.limit_compensations, hand::TelemetrySemantic::kLimitCompensations);
-            raw(snapshot.stall_detection_times, hand::TelemetrySemantic::kStallDetectionTimes);
-            raw(snapshot.stall_thresholds, hand::TelemetrySemantic::kStallThresholds);
-            raw(snapshot.stall_hold_currents, hand::TelemetrySemantic::kStallHoldCurrents);
-        }
-        void publish_fault_samples(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
-                                   const rclcpp::Time &now) {
-            if (snapshot.faults && state_supported("fault_statuses", caps, device->get_identity()) &&
-                changed("fault_statuses", snapshot.faults->meta)) {
-                fault_status_pub->publish(fault_statuses(*snapshot.faults, caps, device->get_identity(), now));
-            }
-            if (snapshot.faults && changed("faults", snapshot.faults->meta)) {
-                const auto pub = telemetry_pubs.find(hand::TelemetrySemantic::kFaults);
-                const auto *cap = caps.telemetry_channel(hand::TelemetrySemantic::kFaults);
-                if (pub != telemetry_pubs.end() && (cap != nullptr)) {
-                    hand::RawVectorSample sample;
-                    sample.raw.assign(snapshot.faults->raw.begin(), snapshot.faults->raw.end());
-                    sample.meta = snapshot.faults->meta;
-                    pub->second->publish(telemetry(sample, *cap, now));
-                }
-            }
-        }
-        void publish_force_payload(const hand::ForceSample &sample, const hand::DeviceCapabilities &caps,
-                                   const rclcpp::Time &now) {
-            if (changed("force", sample.meta)) {
-                if (tactile_pub && !sample.tactile.empty()) {
-                    if (const auto *cap = caps.telemetry_channel(hand::TelemetrySemantic::kForce)) {
-                        tactile_pub->publish(tactile(sample, *cap, now));
-                    }
-                }
-                if (sensors_pub && !sample.sensors.empty()) {
-                    sensors_pub->publish(sensors(sample, now));
-                }
-                if (force_pub && state_supported("force", caps) && sample.tactile.empty() && sample.sensors.empty()) {
-                    if (const auto *cap = caps.telemetry_channel(hand::TelemetrySemantic::kForce)) {
-                        hand::RawVectorSample vector;
-                        vector.raw.assign(sample.raw.begin(), sample.raw.end());
-                        vector.meta = sample.meta;
-                        force_pub->publish(telemetry(vector, *cap, now));
-                    }
-                }
-            }
         }
         void publish_force_samples(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
                                    const rclcpp::Time &now) {
-            if (snapshot.force) {
-                const auto &sample = *snapshot.force;
-                publish_force_payload(sample, caps, now);
-                for (const auto &field : sample.fields) {
-                    const auto found = field_pubs.find(field.name);
-                    if (found != field_pubs.end() && changed("force/" + field.name, field.meta)) {
-                        found->second->publish(force_field(field, now));
-                    }
+            if (!snapshot.force) {
+                return;
+            }
+            for (const auto &field : snapshot.force->fields) {
+                const auto found = field_pubs.find(field.name);
+                if (found != field_pubs.end() && found->second->get_subscription_count() > 0 &&
+                    changed("force/" + field.name, field.meta, snapshot.connection_generation)) {
+                    found->second->publish(force_field(field, caps, now));
                 }
             }
         }
-        void publish_other_samples(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
-                                   const rclcpp::Time &now) {
-            if (normal_pub && snapshot.normal_force_resultant &&
-                changed("normal_force_resultant", snapshot.normal_force_resultant->meta)) {
-                normal_pub->publish(normal_force(*snapshot.normal_force_resultant, now));
-            }
-            if (stall_pub &&
-                (snapshot.stall_detection_times || snapshot.stall_thresholds || snapshot.stall_hold_currents)) {
-                // Do not short-circuit: record all three independent signatures.
-                bool updated = false;
-                if (snapshot.stall_detection_times) {
-                    updated |= changed("stall/time", snapshot.stall_detection_times->meta);
-                }
-                if (snapshot.stall_thresholds) {
-                    updated |= changed("stall/threshold", snapshot.stall_thresholds->meta);
-                }
-                if (snapshot.stall_hold_currents) {
-                    updated |= changed("stall/current", snapshot.stall_hold_currents->meta);
-                }
-                if (updated) {
-                    stall_pub->publish(stall_message(snapshot, caps));
+        void publish_stall(const hand::HandSnapshot &snapshot, const hand::DeviceCapabilities &caps,
+                           const rclcpp::Time &now) {
+            const auto generation = snapshot.connection_generation;
+            // Record independent signatures even if another setting has already changed.
+            bool updated = snapshot.stall_detection_times &&
+                           changed("stall/time", snapshot.stall_detection_times->meta, generation);
+            updated |=
+                snapshot.stall_thresholds && changed("stall/threshold", snapshot.stall_thresholds->meta, generation);
+            updated |= snapshot.stall_hold_currents &&
+                       changed("stall/current", snapshot.stall_hold_currents->meta, generation);
+            if (updated) {
+                if (const auto state = stall_message(snapshot, caps, now)) {
+                    stall_pub->publish(*state);
                 }
             }
         }
@@ -906,18 +823,21 @@ namespace linkerbot_hand_ros_cpp {
             std::lock_guard<std::mutex> const publication(publication_mutex);
             try {
                 publish_status();
-                metadata_publish();
-                if (config.publish_rate_hz == 0) {
+                if (!device->is_open()) {
+                    metadata_publish();
                     return;
                 }
                 const auto snapshot = device->get_snapshot();
                 const auto caps = device->get_capabilities();
+                metadata_publish(caps, &snapshot);
+                if (config.publish_rate_hz == 0 || !published_description->verified ||
+                    snapshot.connection_generation != published_description->connection_generation) {
+                    return;
+                }
                 const auto now = node.now();
-                publish_missing_states(snapshot, caps, now);
                 publish_joint_samples(snapshot, caps, now);
-                publish_fault_samples(snapshot, caps, now);
                 publish_force_samples(snapshot, caps, now);
-                publish_other_samples(snapshot, caps, now);
+                publish_stall(snapshot, caps, now);
             } catch (const std::exception &error) {
                 report(error);
             }
@@ -938,6 +858,9 @@ namespace linkerbot_hand_ros_cpp {
             value("consecutive_errors", health.consecutive_errors);
             value("pending_commands", health.pending_commands());
             value("superseded_commands", health.superseded_commands());
+            if (!config.diagnostics_verbose) {
+                return;
+            }
             const auto unknown = std::numeric_limits<double>::quiet_NaN();
             auto instant = [&](const auto &time) {
                 return time ? std::chrono::duration<double>(time->time_since_epoch()).count() : unknown;
@@ -976,8 +899,8 @@ namespace linkerbot_hand_ros_cpp {
             }
         }
         template <typename Value>
-        void append_error_diagnostics(const hand::HandHealth &health, diagnostic_msgs::msg::DiagnosticStatus &status,
-                                      const Value &value) {
+        void append_error_diagnostics(const hand::HandHealth &health, const hand::HandSnapshot &snapshot,
+                                      diagnostic_msgs::msg::DiagnosticStatus &status, const Value &value) {
             status.level = diagnostic_msgs::msg::DiagnosticStatus::OK;
             status.message = "operational";
             if (!active) {
@@ -987,7 +910,6 @@ namespace linkerbot_hand_ros_cpp {
                 status.level = 2;
                 status.message = "device is not operational";
             } else {
-                const auto snapshot = device->get_snapshot();
                 if (!snapshot.angles || !snapshot.angles->meta.valid || snapshot.angles->meta.stale ||
                     (health.consecutive_errors != 0u)) {
                     status.level = 1;
@@ -1009,7 +931,6 @@ namespace linkerbot_hand_ros_cpp {
             }
         }
         template <typename Value> void append_channel_diagnostics(const hand::HandHealth &health, const Value &value) {
-            const auto unknown = std::numeric_limits<double>::quiet_NaN();
             auto seconds = [](const auto &duration) {
                 return duration ? std::chrono::duration<double>(*duration).count()
                                 : std::numeric_limits<double>::quiet_NaN();
@@ -1020,7 +941,7 @@ namespace linkerbot_hand_ros_cpp {
                 value("channel_" + channel.channel + "_timeouts", channel.timeouts);
                 value("channel_" + channel.channel + "_completed_reads", channel.completed_reads);
                 value("channel_" + channel.channel + "_feedback_samples", channel.feedback_samples);
-                value("channel_" + channel.channel + "_command_feedback_samples", unknown);
+                value("channel_" + channel.channel + "_command_feedback_samples", channel.command_feedback_samples);
                 value("channel_" + channel.channel + "_feedback_policy",
                       channel.channel == "angles" ? config.angle_feedback : "unknown");
                 value("channel_" + channel.channel + "_origin", "unknown");
@@ -1038,13 +959,10 @@ namespace linkerbot_hand_ros_cpp {
             const auto unknown = std::numeric_limits<double>::quiet_NaN();
             for (const auto &field : caps.force_fields()) {
                 const auto prefix = "force_" + std::string(field.name);
-                const auto parameter_name = prefix + "_hz";
-                double requested =
-                    node.has_parameter(parameter_name) ? node.get_parameter(parameter_name).as_double() : unknown;
-                if (field.name == "fn") {
-                    requested = std::max(requested, node.get_parameter("force_hz").as_double());
-                }
-                value(prefix + "_requested_hz", requested);
+                // Parameter updates already hold the ROS parameter lock before taking
+                // gate. Read the validated configuration here to avoid the reverse order.
+                const auto rate = config.force_rates.find(std::string(field.name));
+                value(prefix + "_requested_hz", rate != config.force_rates.end() ? rate->second : unknown);
                 double query_rate = field.query_channel ? 0.0 : unknown;
                 if (const auto query_channel = field.query_channel) {
                     for (const auto &query : config.polling) {
@@ -1057,7 +975,7 @@ namespace linkerbot_hand_ros_cpp {
                 value(prefix + "_achieved_hz", unknown);
                 value(prefix + "_query_channel",
                       field.query_channel ? semantic_name(field.query_channel.value_or(hand::TelemetrySemantic::kForce))
-                                          : "unknown");
+                                          : "none");
                 value(prefix + "_supported",
                       field.supported.has_value() ? bool_text(field.supported.value_or(false)) : "unknown");
             }
@@ -1066,14 +984,13 @@ namespace linkerbot_hand_ros_cpp {
             if (device) {
                 const auto caps = device->get_capabilities();
                 std::string unavailable_states;
-                for (const auto *name : {"fault_statuses", "force", "tactile", "tactile_sensors",
-                                         "normal_force_resultant", "stall_protection"}) {
-                    if (!state_supported(name, caps, device->get_identity())) {
+                for (const auto *name : {"angles", "stall_protection"}) {
+                    if (!state_supported(name, caps)) {
                         unavailable_states += std::string(name) + " ";
                     }
                 }
                 for (auto semantic : kStateInterfaces) {
-                    if (!state_supported(semantic_name(semantic), caps, device->get_identity())) {
+                    if (!state_supported(semantic_name(semantic), caps)) {
                         unavailable_states += semantic_name(semantic) + " ";
                     }
                 }
@@ -1111,11 +1028,29 @@ namespace linkerbot_hand_ros_cpp {
                 item.value = stream.str();
                 status.values.push_back(std::move(item));
             };
+            hand::HandSnapshot snapshot;
+            if (active && device && health.connected()) {
+                try {
+                    snapshot = device->get_snapshot();
+                } catch (const hand::HandError &error) {
+                    // A concurrent disconnect must not terminate the diagnostics callback.
+                    report(error);
+                }
+            }
             append_basic_diagnostics(health, status, value);
-            append_error_diagnostics(health, status, value);
-            append_channel_diagnostics(health, value);
-            append_projection_diagnostics(value);
+            append_error_diagnostics(health, snapshot, status, value);
+            if (config.diagnostics_verbose) {
+                append_channel_diagnostics(health, value);
+                append_projection_diagnostics(value);
+            }
             array.status.push_back(std::move(status));
+            if (active && device) {
+                const auto caps = device->get_capabilities();
+                if (caps.supports(hand::TelemetrySemantic::kFaults)) {
+                    array.status.push_back(fault_diagnostics(node.get_fully_qualified_name(), snapshot, caps,
+                                                             device->get_identity(), node.now()));
+                }
+            }
             diagnostic_pub->publish(array);
         }
         void close() {
@@ -1139,11 +1074,11 @@ namespace linkerbot_hand_ros_cpp {
         }
         void cleanup() {
             close();
+            joint_states_pub.reset();
             publish_timer.reset();
             diagnostic_timer.reset();
             published.clear();
-            mocked.clear();
-            published_capabilities.reset();
+            published_description.reset();
             published_identity_generation = 0;
             published_identity_timestamp.reset();
             device.reset();
@@ -1174,6 +1109,9 @@ namespace linkerbot_hand_ros_cpp {
                 throw hand::LifecycleError("cleanup previous configuration first");
             }
             impl_->config = read_config(*this);
+            if (impl_->config.publish_joint_states) {
+                impl_->joint_states_pub = impl_->publisher<sensor_msgs::msg::JointState>("~/joint_states", state_qos());
+            }
             impl_->tracked.reserve(impl_->config.max_tracked_commands);
             if (!impl_->config.discover) {
                 impl_->device = impl_->factory ? impl_->factory(impl_->config.device) : make_device(impl_->config);
@@ -1217,7 +1155,6 @@ namespace linkerbot_hand_ros_cpp {
                 impl_->device->start_polling(impl_->config.polling);
             }
             impl_->published.clear();
-            impl_->mocked.clear();
             impl_->published_identity_generation = 0;
             impl_->metadata_publish();
             impl_->support_status();

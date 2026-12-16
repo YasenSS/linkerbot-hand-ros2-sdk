@@ -1,4 +1,7 @@
-# Coordinated dependency checks
+# Upstream Python dependency checks
+
+This fork runs the C++ Report Card and sanitizer workflows. The snapshots below
+describe the upstream Python CI and can also be used with `tests/docker/run.sh`.
 
 `.github/ci-dependencies.json` records immutable companion SDK commits for the
 supported compatibility set. Update these snapshots when adopting companion

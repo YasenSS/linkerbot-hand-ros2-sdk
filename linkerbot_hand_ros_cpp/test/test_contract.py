@@ -151,6 +151,8 @@ def public_node(tmp_path):
 def test_all_public_services_topics_and_parameters_exist_without_device(public_node):
     node, prefix = public_node
     expected_topics, expected_services = python_ros_contract()
+    # This publisher is opt-in and is exercised after configure in test_launch.
+    expected_topics.pop("/joint_states")
     deadline = time.monotonic() + 5
     observed_topics, observed_services = {}, {}
     while time.monotonic() < deadline:
@@ -169,6 +171,18 @@ def test_all_public_services_topics_and_parameters_exist_without_device(public_n
         assert observed_services.get(prefix + name) == [
             "linkerbot_hand_msgs/srv/" + service_type
         ]
+    assert prefix + "/joint_states" not in observed_topics
+    for retired in (
+        "/capabilities",
+        "/state/fault_statuses",
+        "/state/force",
+        "/state/tactile",
+        "/state/tactile_sensors",
+        "/state/normal_force_resultant",
+        "/command/motion_times",
+        "/command/accelerations",
+    ):
+        assert prefix + retired not in observed_topics
     for name, topic_type in expected_topics.items():
         actual = name if name == "/diagnostics" else prefix + name
         assert observed_topics.get(actual) == [topic_type]
@@ -267,11 +281,10 @@ def python_ros_contract():
                 and isinstance(name.value, str)
             ):
                 suffix = name.value.removeprefix("~")
-                package = (
-                    "diagnostic_msgs"
-                    if message.id == "DiagnosticArray"
-                    else "linkerbot_hand_msgs"
-                )
+                package = {
+                    "DiagnosticArray": "diagnostic_msgs",
+                    "JointState": "sensor_msgs",
+                }.get(message.id, "linkerbot_hand_msgs")
                 topics[suffix] = f"{package}/msg/{message.id}"
     for semantic in _assignment(source / "command_interface.py", "_RAW_COMMANDS").elts:
         topics["/command/" + semantic.attr.lower()] = (
@@ -281,7 +294,7 @@ def python_ros_contract():
         source / "state_publisher.py", "_SAMPLE_ATTRIBUTES"
     ).keys:
         topics["/state/" + semantic.attr.lower()] = (
-            "linkerbot_hand_msgs/msg/HandTelemetry"
+            "linkerbot_hand_msgs/msg/HandStateTelemetry"
         )
     rates = _assignment(source / "driver_config.py", "POLL_RATE_PARAMETERS")
     for name in rates.keys:
@@ -289,11 +302,20 @@ def python_ros_contract():
             topics["/state/" + name.value.removesuffix("_hz")] = (
                 "linkerbot_hand_msgs/msg/HandForceField"
             )
-    services = {
-        "/get_device_info": "GetDeviceInfo",
-        "/get_stall_protection": "GetStallProtection",
-        "/recover": "Recover",
-    }
+    services = {}
+    for filename in ("management.py", "node.py"):
+        tree = ast.parse((source / filename).read_text())
+        for call in ast.walk(tree):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Attribute)
+                and call.func.attr in {"_add_service", "create_service"}
+                and len(call.args) >= 2
+                and isinstance(call.args[0], ast.Name)
+                and isinstance(call.args[1], ast.Constant)
+                and isinstance(call.args[1].value, str)
+            ):
+                services[call.args[1].value.removeprefix("~")] = call.args[0].id
     for name in ("_STALL_SETTERS", "_CONFIG_SETTERS"):
         for key in _assignment(source / "management.py", name).keys:
             if key is not None:
@@ -314,13 +336,20 @@ def python_ros_contract():
 
 def test_baseline_contract_extraction_is_complete():
     topics, services = python_ros_contract()
-    assert len(services) == 24
+    assert len(topics) == 32
+    assert len(services) == 28
+    assert services["/can_configuration"] == "ConfigureCAN"
+    assert services["/get_sensor_info"] == "GetSensorInfo"
     assert topics["/command/angles"] == "linkerbot_hand_msgs/msg/HandJointCommand"
     assert (
-        topics["/state/fault_statuses"]
-        == "linkerbot_hand_msgs/msg/HandFaultStatusState"
+        topics["/_internal/description"]
+        == "linkerbot_hand_msgs/msg/HandDeviceDescription"
     )
+    assert topics["/diagnostics"] == "diagnostic_msgs/msg/DiagnosticArray"
+    assert topics["/joint_states"] == "sensor_msgs/msg/JointState"
+    assert topics["/state/currents"] == "linkerbot_hand_msgs/msg/HandStateTelemetry"
     assert topics["/state/force_px"] == "linkerbot_hand_msgs/msg/HandForceField"
+    assert topics["/state/force_xyz"] == "linkerbot_hand_msgs/msg/HandForceField"
 
 
 def test_multi_launch_arguments_cover_python_baseline():

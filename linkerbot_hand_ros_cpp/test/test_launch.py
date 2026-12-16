@@ -23,6 +23,7 @@ def test_manual_launch_keeps_configured_driver_inactive(tmp_path):
                 "linkerbot_hand_ros_cpp",
                 "hand.launch.py",
                 "autostart:=false",
+                "publish_joint_states:=true",
                 f"namespace:={namespace}",
             ],
             stdout=log,
@@ -58,6 +59,13 @@ def test_manual_launch_keeps_configured_driver_inactive(tmp_path):
                 call(get_state, GetState.Request()).current_state.id
                 == State.PRIMARY_STATE_INACTIVE
             )
+            topic = f"{prefix}/joint_states"
+            deadline = time.monotonic() + 5
+            while node.count_publishers(topic) == 0 and time.monotonic() < deadline:
+                rclpy.spin_once(node, timeout_sec=0.05)
+            assert dict(node.get_topic_names_and_types()).get(topic) == [
+                "sensor_msgs/msg/JointState"
+            ], log_path.read_text()
             request.transition.id = Transition.TRANSITION_CLEANUP
             assert call(change_state, request).success
         finally:

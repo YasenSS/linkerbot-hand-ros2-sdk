@@ -39,6 +39,10 @@ and a separate workspace for each ROS distribution.
 
 Open the [Web console](linkerbot_hand_ros/docs/gui.md) with `ros2 launch linkerbot_hand_gui hand_gui.launch.py`.
 
+After upgrading to `linkerbot_hand_msgs` 3.x, rebuild the messages, driver and GUI
+and source the same workspace in every terminal. Subscribe to `state/force_<field>`
+for tactile samples and use `get_sensor_info` for sensor layouts.
+
 Project-specific validation commands are documented in [Development checks](DEVELOPMENT.md).
 
 ## Contributing and license

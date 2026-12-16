@@ -38,7 +38,8 @@ Ubuntu 22.04 使用 ROS 2 Humble，Ubuntu 24.04 使用 Jazzy；依赖和本仓�
 
 运行 `ros2 launch linkerbot_hand_gui hand_gui.launch.py` 打开[Web 上位机](linkerbot_hand_ros/docs/zh/gui.md)。
 
-请使用配套的 GitHub Hand Python SDK。更新消息定义后重新构建，并在驱动端和 GUI 端加载同一套工作空间。Humble 的 Web GUI 通过 `state/tactile_sensors` 获取聚合触觉数据，Jazzy 还可订阅通过消息类型哈希校验的独立力字段话题。
+升级至 `linkerbot_hand_msgs` 3.x 后，请重新构建消息包、驱动和 GUI，并在各终端加载同一套工作空间。
+触觉数据通过 `state/force_<字段名>` 发布，传感器布局通过 `get_sensor_info` 获取。
 
 项目专属的验证命令见[开发检查](DEVELOPMENT.md)。
 
