@@ -12,6 +12,93 @@ def build_diagnostic_status(
     model: str,
     active: bool,
     health: HealthStatus,
+    verbose: bool = False,
+    driver_metrics=None,
+) -> DiagnosticStatus:
+    """Default to current health and active rates; full counters are opt-in."""
+    if verbose:
+        status = _build_verbose_status(
+            node_name=node_name, model=model, active=active, health=health
+        )
+    else:
+        level, message = _level_and_message(active=active, health=health)
+        status = DiagnosticStatus(
+            name=f"{node_name}: hand_driver",
+            hardware_id=model,
+            level=level,
+            message=message,
+        )
+        status.values = [
+            _value("connected", health.connected),
+            _value("connection_state", health.connection_state.value),
+            _value("connection_generation", health.connection_generation),
+            _value("identity_verified", health.identity_verified),
+            _value("polling_active", health.polling_active),
+            _value("consecutive_errors", health.consecutive_errors),
+            _value("transport_dropped_frames", health.transport.dropped_frames),
+            _value("transport_route_misses", health.transport.route_misses),
+            _value("transport_bus_errors", health.transport.bus_errors),
+        ]
+        if health.recent_error is not None and (
+            health.consecutive_errors or any(c.paused for c in health.channels)
+        ):
+            status.values.extend(
+                (
+                    _value("recent_error_code", health.recent_error.code.value),
+                    _value("recent_error_message", health.recent_error.message),
+                )
+            )
+        for channel in health.channels:
+            if not (channel.requested_hz or channel.paused or channel.timeouts):
+                continue
+            prefix = f"channel_{channel.channel}"
+            status.values.extend(
+                _value(f"{prefix}_{name}", getattr(channel, name))
+                for name in (
+                    "requested_hz",
+                    "achieved_hz",
+                    "timeouts",
+                    "missed_deadlines",
+                    "paused",
+                )
+            )
+        for field in health.force_fields:
+            if not field.requested_hz:
+                continue
+            status.values.extend(
+                _value(f"force_{field.field}_{name}", getattr(field, name))
+                for name in ("requested_hz", "query_hz", "achieved_hz", "query_channel")
+            )
+    if driver_metrics is not None:
+        failed = (
+            driver_metrics.latest_state_failed
+            or driver_metrics.latest_command_failed
+            or driver_metrics.latest_feedback_failed
+        )
+        if failed:
+            status.level = max(status.level, DiagnosticStatus.WARN)
+            status.message = "ROS operation failed: " + driver_metrics.last_error
+            status.values.append(_value("ros_error", driver_metrics.last_error))
+        if verbose:
+            status.values.extend(
+                _value(f"ros_{name}", getattr(driver_metrics, name))
+                for name in (
+                    "state_successes",
+                    "state_errors",
+                    "command_successes",
+                    "command_errors",
+                    "feedback_errors",
+                )
+            )
+    return status
+
+
+def _build_verbose_status(
+    *,
+    node_name: str,
+    model: str,
+    active: bool,
+    health: HealthStatus,
 ) -> DiagnosticStatus:
     """Build one diagnostic status using only the cached health contract."""
 
@@ -104,6 +191,7 @@ def build_diagnostic_status(
                 ),
                 _value(f"{prefix}_missed_deadlines", channel.missed_deadlines),
                 _value(f"{prefix}_timeouts", channel.timeouts),
+                _value(f"{prefix}_paused", channel.paused),
                 _value(f"{prefix}_age_s", age.age_s),
                 _value(f"{prefix}_valid", age.valid),
                 _value(f"{prefix}_stale", age.stale),
@@ -143,9 +231,14 @@ def _level_and_message(
     if not health.identity_verified:
         return DiagnosticStatus.ERROR, "device identity is not verified"
     if health.consecutive_errors >= 3:
-        return DiagnosticStatus.ERROR, "repeated SDK I/O errors"
+        return DiagnosticStatus.ERROR, "repeated SDK errors"
     if health.consecutive_errors:
-        return DiagnosticStatus.WARN, "latest SDK I/O operation failed"
+        return DiagnosticStatus.WARN, "latest SDK operation failed"
+    if any(channel.paused for channel in health.channels):
+        return (
+            DiagnosticStatus.WARN,
+            "SDK polling channel paused after repeated failures",
+        )
     angles = next(
         (
             channel.data_age
@@ -166,3 +259,70 @@ def _value(key: str, value: object) -> KeyValue:
 
 
 __all__ = ["build_diagnostic_status"]
+
+
+def build_fault_diagnostics(
+    *, node_name, model, snapshot, capabilities, health, force_stale=False
+):
+    """Publish decoded faults only, using standard diagnostics and original stamp."""
+    from linkerbot_hand import TelemetrySemantic, describe_fault
+
+    sample = None if snapshot is None else snapshot.fault_statuses
+    capability = capabilities.telemetry_channel(TelemetrySemantic.FAULTS)
+    if capability is None:
+        return []
+    age = next(
+        (
+            channel.data_age
+            for channel in health.channels
+            if channel.channel == "faults"
+        ),
+        None,
+    )
+    stale = (
+        force_stale
+        or sample is None
+        or age is None
+        or not age.valid
+        or age.stale
+        or age.sequence != sample.meta.sequence
+        or age.connection_generation != snapshot.connection_generation
+    )
+    values = []
+    codes = []
+    if sample is not None:
+        for name, faults in zip(
+            capability.channels, sample.fault_statuses, strict=True
+        ):
+            codes.extend(faults)
+            if faults:
+                values.append(
+                    _value(
+                        name,
+                        "; ".join(f"{code}: {describe_fault(code)}" for code in faults),
+                    )
+                )
+        values.extend(
+            (
+                _value("sequence", sample.meta.sequence),
+                _value("collected_at.sec", sample.meta.collected_at.sec),
+                _value("collected_at.nanosec", sample.meta.collected_at.nanosec),
+            )
+        )
+    return [
+        DiagnosticStatus(
+            name=f"{node_name}: faults",
+            hardware_id=model,
+            level=DiagnosticStatus.STALE
+            if stale
+            else DiagnosticStatus.ERROR
+            if codes
+            else DiagnosticStatus.OK,
+            message="故障样本未获取或已过期"
+            if stale
+            else "设备报告故障"
+            if codes
+            else "无设备故障",
+            values=values,
+        )
+    ]

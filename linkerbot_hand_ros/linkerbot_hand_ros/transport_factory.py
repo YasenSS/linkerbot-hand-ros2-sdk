@@ -6,13 +6,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from linkerbot_hand import (
-    DeviceCapabilities,
-    HandDevice,
-    HandSide,
-    TransportKind,
-    ValidationError,
-)
+from linkerbot_hand import HandDevice, HandSide, TransportKind, ValidationError
+from linkerbot_hand.capabilities.types import DeviceCapabilities
 from linkerbot_transport.can import CANTransport
 from linkerbot_transport.canfd import (
     CANFDConfigOptions,
@@ -99,6 +94,7 @@ def create_hand_device(
     *,
     transport_factories: TransportFactories | None = None,
     device_factory: DeviceConstructor = HandDevice,
+    clock: object | None = None,
 ) -> HandDevice:
     """Construct the single public SDK facade without opening the transport."""
 
@@ -114,8 +110,10 @@ def create_hand_device(
     )
     options: dict[str, Any] = {
         "model": capabilities.model,
+        "protocol": capabilities.protocol,
         "transport": transport,
         "config": configuration.device_config,
+        "clock": clock,
     }
     if capabilities.side is not HandSide.NOT_APPLICABLE:
         options["side"] = capabilities.side.value
@@ -202,7 +200,12 @@ def _create_vendor_canfd(
     capabilities: DeviceCapabilities,
     factories: TransportFactories,
 ) -> object:
-    if capabilities.transport.kind is not TransportKind.CAN_FD:
+    classic_hop = (
+        capabilities.transport.kind is TransportKind.CAN
+        and capabilities.protocol.value == "hop"
+        and capabilities.model in ("L6", "O6", "O30")
+    )
+    if capabilities.transport.kind is not TransportKind.CAN_FD and not classic_hop:
         raise ValidationError(
             "vendor_canfd is only valid for CAN FD hand profiles",
             model=capabilities.model,

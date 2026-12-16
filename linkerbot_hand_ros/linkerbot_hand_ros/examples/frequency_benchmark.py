@@ -21,11 +21,8 @@ from rclpy.utilities import remove_ros_args
 from linkerbot_hand_msgs.msg import (
     HandCommandStatus,
     HandCommandStatusBatch,
+    HandForceField,
     HandJointState,
-    HandNormalForceResultant,
-    HandTactileSensorState,
-    HandTactileState,
-    HandTelemetry,
 )
 from linkerbot_hand_ros.benchmark import (
     BenchmarkMeasurements,
@@ -34,6 +31,7 @@ from linkerbot_hand_ros.benchmark import (
     DiagnosticObservation,
     LatencyStats,
     StateEvent,
+    _connection_failure_reason,
     evaluate_measurements,
 )
 from linkerbot_hand_ros.client import HandCommandClient
@@ -142,7 +140,10 @@ class FrequencyBenchmarkNode(Node):
     def __init__(self, driver_name: str) -> None:
         super().__init__("linkerbot_hand_frequency_benchmark")
         self.driver_name = driver_name.rstrip("/")
-        self.command_client = HandCommandClient(self, self.driver_name)
+        self._layout = None
+        self.command_client = HandCommandClient(
+            self, self.driver_name, on_description=self._on_description
+        )
         self.parameter_client = self.create_client(
             SetParametersAtomically, f"{self.driver_name}/set_parameters_atomically"
         )
@@ -151,7 +152,7 @@ class FrequencyBenchmarkNode(Node):
         self.command_events: list[CommandEvent] = []
         self.diagnostic_observations: list[DiagnosticObservation] = []
         self._observation_subscriptions = []
-        self._force_channels: tuple[str, ...] = ()
+        self._field_subscriptions = {}
 
     def start_observing(self) -> None:
         """Subscribe to high-rate data after capability discovery completes."""
@@ -180,48 +181,6 @@ class FrequencyBenchmarkNode(Node):
                     STATE_QOS,
                 ),
             ]
-            force = self.command_client.telemetry_capability("force")
-            if force is not None:
-                self._force_channels = tuple(force.channel_names)
-                if force.payload_projection == "tactile_matrix":
-                    specifications.append(
-                        (
-                            HandTactileState,
-                            f"{self.driver_name}/state/tactile",
-                            self._on_tactile,
-                            STATE_QOS,
-                        )
-                    )
-                elif force.payload_projection == "tactile_descriptor":
-                    specifications.extend(
-                        (
-                            (
-                                HandTactileSensorState,
-                                f"{self.driver_name}/state/tactile_sensors",
-                                self._on_tactile_sensors,
-                                STATE_QOS,
-                            ),
-                            (
-                                HandNormalForceResultant,
-                                f"{self.driver_name}/state/normal_force_resultant",
-                                self._on_force_resultant,
-                                STATE_QOS,
-                            ),
-                        )
-                    )
-                elif force.payload_projection == "raw_vector":
-                    specifications.append(
-                        (
-                            HandTelemetry,
-                            f"{self.driver_name}/state/force",
-                            self._on_scalar_force,
-                            STATE_QOS,
-                        )
-                    )
-                else:
-                    raise RuntimeError(
-                        f"未知触觉投影: {force.payload_projection!r}; 请同步重建消息包和驱动"
-                    )
             for message_type, topic, callback, qos in specifications:
                 subscriptions.append(
                     self.create_subscription(message_type, topic, callback, qos)
@@ -231,6 +190,7 @@ class FrequencyBenchmarkNode(Node):
                 self.destroy_subscription(subscription)
             raise
         self._observation_subscriptions = subscriptions
+        self._sync_force_subscriptions()
 
     @property
     def latest_diagnostic(self) -> DiagnosticObservation | None:
@@ -238,92 +198,139 @@ class FrequencyBenchmarkNode(Node):
             return None
         return self.diagnostic_observations[-1]
 
-    def _on_angles(self, message: HandJointState) -> None:
-        observed_at = time.monotonic()
-        joint_count = len(message.joint_names)
-        structurally_valid = (
-            joint_count > 0
-            and len(message.raw) == joint_count
-            and len(message.percent) == joint_count
-            and len(message.percent_valid) == joint_count
-            and len(message.physical_rad) == joint_count
-            and len(message.physical_rad_valid) == joint_count
+    def clear_observations(self) -> None:
+        """Release finished-window events, retaining only the latest baseline."""
+
+        latest = self.latest_diagnostic
+        self.state_events.clear()
+        self.command_events.clear()
+        self.diagnostic_observations[:] = [latest] if latest is not None else []
+
+    def _on_description(self, message):
+        if self._layout != message:
+            self.latest_percent_angles = None
+        self._layout = message
+        self._sync_force_subscriptions()
+
+    def _sample_stale(self, header, semantic):
+        layout = self._layout
+        if layout is None:
+            return True
+        policy = next(
+            (channel for channel in layout.streams if channel.semantic == semantic),
+            None,
         )
+        if policy is None:
+            return True
+        age = (
+            self.get_clock().now().nanoseconds
+            - (header.stamp.sec * 1_000_000_000 + header.stamp.nanosec)
+        ) / 1e9
+        return age < 0 or age > policy.stale_after_s
+
+    def _on_angles(self, message: HandJointState) -> None:
+        layout = self._layout
+        valid = bool(
+            layout
+            and len(message.raw) == len(layout.joints) > 0
+            and all(math.isfinite(v) for v in message.raw)
+        )
+        stale = self._sample_stale(message.header, "angles")
+        self.latest_percent_angles = None
         if (
-            structurally_valid
-            and message.meta.valid
-            and not message.meta.stale
-            and all(message.percent_valid)
-            and all(math.isfinite(value) for value in message.percent)
+            valid
+            and not stale
+            and all(joint.percent.supported for joint in layout.joints)
         ):
-            self.latest_percent_angles = tuple(message.percent)
+            self.latest_percent_angles = tuple(
+                100
+                * (raw - joint.percent.raw_at_zero)
+                / (joint.percent.raw_at_hundred - joint.percent.raw_at_zero)
+                for raw, joint in zip(message.raw, layout.joints, strict=True)
+            )
         self.state_events.append(
             StateEvent(
                 channel="angles",
-                observed_at=observed_at,
-                sequence=message.meta.sequence,
-                generation=message.meta.connection_generation,
-                valid=message.meta.valid and structurally_valid,
-                stale=message.meta.stale,
+                observed_at=time.monotonic(),
+                valid=valid,
+                stale=stale,
             )
         )
 
-    def _on_tactile(self, message: HandTactileState) -> None:
-        structurally_valid = (
-            tuple(matrix.finger_name for matrix in message.fingers)
-            == self._force_channels
-            and bool(message.fingers)
-            and all(
-                matrix.rows > 0
-                and matrix.columns > 0
-                and len(matrix.raw) == matrix.rows * matrix.columns
-                for matrix in message.fingers
+    def _sync_force_subscriptions(self):
+        if not self._observation_subscriptions or self._layout is None:
+            return
+        wanted = {
+            field.semantic for sensor in self._layout.sensors for field in sensor.fields
+        }
+        for name in set(self._field_subscriptions) - wanted:
+            self.destroy_subscription(self._field_subscriptions.pop(name))
+        for name in wanted - set(self._field_subscriptions):
+            self._field_subscriptions[name] = self.create_subscription(
+                HandForceField,
+                f"{self.driver_name}/state/force_{name}",
+                lambda message, field=name: self._on_force_field(field, message),
+                STATE_QOS,
             )
-        )
-        self._record_force_event("tactile", message.meta, structurally_valid)
 
-    def _on_tactile_sensors(self, message: HandTactileSensorState) -> None:
-        sensors = message.sensors
-        valid = (
-            bool(sensors)
-            and tuple(sensor.finger_name for sensor in sensors) == self._force_channels
-            and tuple(sensor.selected_sensor for sensor in sensors)
-            == tuple(range(1, len(sensors) + 1))
-            and any(sensor.available for sensor in sensors)
-            and all(_complete_sensor(sensor) for sensor in sensors)
+    def _on_force_field(self, name, message):
+        layouts = self._layout.sensors if self._layout else []
+        valid = len(message.sensors) == len(layouts) and bool(layouts)
+        for sensor, layout in zip(message.sensors, layouts):
+            field = next((f for f in layout.fields if f.semantic == name), None)
+            if field is None:
+                valid = valid and not sensor.raw
+            else:
+                valid = (
+                    valid
+                    and len(sensor.raw) == field.element_count * field.component_count
+                    and all(math.isfinite(v) for v in sensor.raw)
+                )
+        fields = {field.semantic for sensor in layouts for field in sensor.fields}
+        # Prefer a matrix/vector field across all sensors, before any scalar.
+        primary = next(
+            (
+                field
+                for field in ("fn", "xyz", "x", "y", "z", "ft", "fd", "px")
+                if field in fields
+            ),
+            min(fields, default=None),
         )
-        # A complete five-identity message counts once, not once per field,
-        # finger, CAN fragment, or derived resultant publication.
-        self._record_force_event("tactile", message.meta, valid)
+        query_channel = self._force_query_channel(name)
+        if name == primary and query_channel == "force":
+            self._record_force_event("tactile", message.header, valid, query_channel)
+        if name == "fns":
+            self._record_force_event(
+                "normal_force_resultant", message.header, valid, query_channel
+            )
 
-    def _on_force_resultant(self, message: HandNormalForceResultant) -> None:
-        valid = (
-            bool(message.finger_names)
-            and tuple(message.finger_names) == self._force_channels
-            and len(message.normal_force_resultant) == len(self._force_channels)
-            and len(message.units) == len(self._force_channels)
-            and all(math.isfinite(value) for value in message.normal_force_resultant)
-        )
-        self._record_force_event("normal_force_resultant", message.meta, valid)
+    def _force_query_channel(self, name):
+        layout = self._layout
+        if layout is None:
+            return None
+        streams = {stream.semantic for stream in layout.streams}
+        diagnostic = self.latest_diagnostic
+        if diagnostic is not None and diagnostic.values.get(
+            "connection_generation"
+        ) == str(layout.connection_generation):
+            key = f"force_{name}_query_channel"
+            if key in diagnostic.values:
+                channel = diagnostic.values[key]
+                return channel if channel in streams else None
+        # Independent streams take priority before diagnostics arrive;
+        # HOP descriptor fields share the force stream.
+        independent = f"force_{name}"
+        if independent in streams:
+            return independent
+        return "force" if "force" in streams else None
 
-    def _on_scalar_force(self, message: HandTelemetry) -> None:
-        valid = (
-            bool(message.channel_names)
-            and tuple(message.channel_names) == self._force_channels
-            and len(message.raw) == len(self._force_channels)
-            and all(math.isfinite(value) for value in message.raw)
-        )
-        self._record_force_event("tactile", message.meta, valid)
-
-    def _record_force_event(self, channel, meta, structurally_valid):
+    def _record_force_event(self, channel, header, structurally_valid, query_channel):
         self.state_events.append(
             StateEvent(
                 channel=channel,
                 observed_at=time.monotonic(),
-                sequence=meta.sequence,
-                generation=meta.connection_generation,
-                valid=meta.valid and structurally_valid,
-                stale=meta.stale,
+                valid=structurally_valid,
+                stale=self._sample_stale(header, query_channel),
             )
         )
 
@@ -389,10 +396,28 @@ class FrequencyBenchmarkNode(Node):
             Parameter("force_hz", value=tactile_hz),
             *[
                 Parameter(f"force_{name}_hz", value=0.0)
-                for name in ("fn", "fns", "ft", "fts", "fd", "fds", "px")
+                for name in (
+                    "fn",
+                    "fns",
+                    "ft",
+                    "fts",
+                    "fd",
+                    "fds",
+                    "px",
+                    "xyz",
+                    "xs",
+                    "ys",
+                    "zs",
+                    "t",
+                    "x",
+                    "y",
+                    "z",
+                )
             ],
             Parameter("publish_rate_hz", value=publish_hz),
             Parameter("diagnostic_rate_hz", value=diagnostic_hz),
+            Parameter("publish_command_history", value=True),
+            Parameter("diagnostics_verbose", value=True),
         ]
         future = self.parameter_client.call_async(
             SetParametersAtomically.Request(
@@ -410,28 +435,9 @@ class FrequencyBenchmarkNode(Node):
         for subscription in self._observation_subscriptions:
             self.destroy_subscription(subscription)
         self._observation_subscriptions.clear()
-
-
-def _complete_sensor(sensor) -> bool:
-    if not sensor.available:
-        return (
-            not sensor.raw_bytes and not sensor.fields and sensor.total_data_length == 0
-        )
-    if not sensor.fields or len(sensor.raw_bytes) != sensor.total_data_length:
-        return False
-    offset = 0
-    for field in sensor.fields:
-        if (
-            field.byte_offset != offset
-            or field.byte_length <= 0
-            or field.element_count <= 0
-            or field.component_count not in (1, 3)
-            or len(field.values) != field.element_count * field.component_count
-            or any(not math.isfinite(value) for value in field.values)
-        ):
-            return False
-        offset += field.byte_length
-    return offset == sensor.total_data_length
+        for subscription in self._field_subscriptions.values():
+            self.destroy_subscription(subscription)
+        self._field_subscriptions.clear()
 
 
 def _spin_until_future(node: Node, future: Future, timeout_s: float) -> None:
@@ -525,82 +531,115 @@ def _run_window(
     angle_hz: float,
     baseline: tuple[float, ...],
 ) -> BenchmarkResult:
-    start_diagnostic = node.latest_diagnostic
-    if start_diagnostic is None:
-        raise RuntimeError("测试开始时缺少 health diagnostics")
-    start_generation = start_diagnostic.values.get("connection_generation")
-    state_start = len(node.state_events)
-    command_start = len(node.command_events)
-    started_at = time.monotonic()
-    deadline = started_at + parsed.duration
-    next_command_at = started_at
-    period = 1.0 / angle_hz
-    sent_at: list[float] = []
-    sent_sequences: set[int] = set()
-
-    while rclpy.ok() and time.monotonic() < deadline:
-        diagnostic = node.latest_diagnostic
-        if diagnostic is not None and (
-            diagnostic.values.get("connected", "").lower() != "true"
-            or diagnostic.values.get("connection_generation") != start_generation
-        ):
-            break
-        now = time.monotonic()
-        timeout_s = min(0.005, max(0.0, next_command_at - now), deadline - now)
-        rclpy.spin_once(node, timeout_sec=timeout_s)
-        now = time.monotonic()
-        if now < next_command_at or now >= deadline:
-            continue
-        values = _angle_values(baseline, now - started_at, parsed)
-        publication = node.command_client.set_percent_angles(values)
-        sent_at.append(time.monotonic())
-        sent_sequences.add(publication.user_sequence)
-        next_command_at += period
-        if next_command_at <= now:
-            missed = math.floor((now - next_command_at) / period) + 1
-            next_command_at += missed * period
-
-    ended_at = min(time.monotonic(), deadline)
-    measurement_end_diagnostic = _latest_diagnostic_at_or_before(
-        node.diagnostic_observations,
-        ended_at,
-    )
-    drain_deadline = time.monotonic() + parsed.drain_time
-    while rclpy.ok() and time.monotonic() < drain_deadline:
-        rclpy.spin_once(
+    try:
+        # Require a new post-configuration baseline, including with zero warmup.
+        waiting_since = time.monotonic()
+        if not _spin_until(
             node,
-            timeout_sec=min(0.05, drain_deadline - time.monotonic()),
-        )
+            lambda: (
+                node.latest_diagnostic is not None
+                and node.latest_diagnostic.observed_at >= waiting_since
+            ),
+            parsed.startup_timeout,
+        ):
+            raise RuntimeError("等待本轮新的 health diagnostics 超时")
+        start_diagnostic = node.latest_diagnostic
+        start_generation = start_diagnostic.values.get("connection_generation")
+        if reason := _connection_failure_reason(start_diagnostic, start_generation):
+            raise RuntimeError(reason)
+        diagnostic_start = len(node.diagnostic_observations)
+        interruption_reason = None
+        state_start = len(node.state_events)
+        command_start = len(node.command_events)
+        started_at = time.monotonic()
+        deadline = started_at + parsed.duration
+        next_command_at = started_at
+        period = 1.0 / angle_hz
+        sent_at: list[float] = []
+        sent_sequences: set[int] = set()
 
-    state_events = tuple(
-        event
-        for event in node.state_events[state_start:]
-        if started_at <= event.observed_at <= ended_at
-    )
-    command_events = tuple(
-        event
-        for event in node.command_events[command_start:]
-        if event.client_id == node.command_client.client_id
-        and event.user_sequence in sent_sequences
-        and started_at <= event.observed_at <= drain_deadline
-    )
-    return evaluate_measurements(
-        BenchmarkMeasurements(
-            client_id=node.command_client.client_id,
-            requested_angle_hz=angle_hz,
-            requested_tactile_hz=parsed.tactile_hz,
-            angle_feedback_policy=parsed.angle_feedback,
-            started_at=started_at,
-            ended_at=ended_at,
-            sent_at=tuple(sent_at),
-            state_events=state_events,
-            command_events=command_events,
-            start_diagnostic=start_diagnostic,
-            measurement_end_diagnostic=measurement_end_diagnostic,
-            end_diagnostic=node.latest_diagnostic,
-        ),
-        minimum_ratio=parsed.minimum_ratio,
-    )
+        while rclpy.ok() and time.monotonic() < deadline:
+            now = time.monotonic()
+            timeout_s = min(0.005, max(0.0, next_command_at - now), deadline - now)
+            rclpy.spin_once(node, timeout_sec=timeout_s)
+            for diagnostic in node.diagnostic_observations[diagnostic_start:]:
+                interruption_reason = _connection_failure_reason(
+                    diagnostic, start_generation
+                )
+                if interruption_reason is not None:
+                    break
+            diagnostic_start = len(node.diagnostic_observations)
+            if interruption_reason is not None:
+                break
+            now = time.monotonic()
+            if now < next_command_at or now >= deadline:
+                continue
+            values = _angle_values(baseline, now - started_at, parsed)
+            publication = node.command_client.set_percent_angles(values)
+            sent_at.append(time.monotonic())
+            sent_sequences.add(publication.user_sequence)
+            next_command_at += period
+            if next_command_at <= now:
+                missed = math.floor((now - next_command_at) / period) + 1
+                next_command_at += missed * period
+
+        ended_at = min(time.monotonic(), deadline)
+        if ended_at < deadline and interruption_reason is None:
+            interruption_reason = "ROS 上下文已停止，测量窗口提前结束"
+        if ended_at <= started_at:
+            raise RuntimeError(interruption_reason or "测量窗口未开始")
+        measurement_end_diagnostic = _latest_diagnostic_at_or_before(
+            node.diagnostic_observations,
+            ended_at,
+        )
+        drain_deadline = time.monotonic() + parsed.drain_time
+        while rclpy.ok() and time.monotonic() < drain_deadline:
+            rclpy.spin_once(
+                node,
+                timeout_sec=min(0.05, drain_deadline - time.monotonic()),
+            )
+
+        state_events = tuple(
+            event
+            for event in node.state_events[state_start:]
+            if started_at <= event.observed_at <= ended_at
+        )
+        command_events = tuple(
+            event
+            for event in node.command_events[command_start:]
+            if event.client_id == node.command_client.client_id
+            and event.user_sequence in sent_sequences
+            and started_at <= event.observed_at <= drain_deadline
+        )
+        return evaluate_measurements(
+            BenchmarkMeasurements(
+                client_id=node.command_client.client_id,
+                requested_angle_hz=angle_hz,
+                requested_tactile_hz=parsed.tactile_hz,
+                angle_feedback_policy=parsed.angle_feedback,
+                started_at=started_at,
+                ended_at=ended_at,
+                requested_duration_s=parsed.duration,
+                interruption_reason=interruption_reason,
+                sent_at=tuple(sent_at),
+                state_events=state_events,
+                command_events=command_events,
+                start_diagnostic=start_diagnostic,
+                diagnostic_period_s=1.0 / parsed.diagnostic_hz,
+                measurement_end_diagnostic=measurement_end_diagnostic,
+                end_diagnostic=node.latest_diagnostic,
+                diagnostics=tuple(
+                    observation
+                    for observation in node.diagnostic_observations
+                    if start_diagnostic.observed_at
+                    <= observation.observed_at
+                    <= drain_deadline
+                ),
+            ),
+            minimum_ratio=parsed.minimum_ratio,
+        )
+    finally:
+        node.clear_observations()
 
 
 def _log_result(
@@ -644,6 +683,8 @@ def _log_result(
     )
     for reason in result.reasons:
         node.get_logger().error(f"  - {reason}")
+    if result.bus_error_delta is None:
+        node.get_logger().warning("  CAN 总线错误计数不可用或已重置，本项未验证")
 
 
 def _format_latency(stats: LatencyStats) -> str:
@@ -726,8 +767,8 @@ def _run(parsed: argparse.Namespace, node: FrequencyBenchmarkNode) -> bool:
             result = _run_window(node, parsed, angle_hz, baseline)
             results.append(result)
             _log_result(node, result, repetition)
-            if any("连接" in reason for reason in result.reasons):
-                raise RuntimeError("连接在测试期间变化，已中止剩余频率测试")
+            if result.interrupted:
+                raise RuntimeError("测频窗口提前结束或连接异常，已中止剩余频率测试")
         if all(result.passed for result in results):
             highest_stable = angle_hz
         else:

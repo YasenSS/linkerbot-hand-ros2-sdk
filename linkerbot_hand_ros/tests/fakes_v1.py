@@ -13,16 +13,15 @@ from linkerbot_hand import (
     CommandSemantic,
     ConnectionState,
     DataOrigin,
-    DeviceInfo,
     HandDevice,
-    HandSnapshot,
     HealthStatus,
     LifecycleState,
     PollingPlan,
-    SampleMeta,
     TelemetrySemantic,
-    VersionField,
 )
+from linkerbot_hand.api._device_info import DeviceInfo, VersionField
+from linkerbot_hand.api._readings import SampleMeta
+from linkerbot_hand.api._snapshot import HandSnapshot
 from linkerbot_hand_ros.driver_config import DriverConfiguration
 
 _FAMILIES = {
@@ -118,10 +117,7 @@ class FakeRuntime:
             raw_identity=b"TEST",
             meta=SampleMeta(
                 sequence=1,
-                collected_at=time.monotonic(),
-                age_s=0.0,
-                valid=True,
-                stale=False,
+                collected_at_ns=round(time.monotonic() * 1000000000),
                 connection_generation=1,
                 origin=DataOrigin.DEVICE_RESPONSE,
                 within_declared_range=True,
@@ -206,6 +202,12 @@ class FakeRuntime:
         self.read_count += 1
         return getattr(self.snapshot, _SNAPSHOT_ATTRIBUTES[semantic])
 
+    def read_sensor_info(self, _timeout):
+        from linkerbot_hand.api.sensor_info import sensor_info_from_profile
+
+        self._require_open()
+        return sensor_info_from_profile(self.capabilities)
+
     def read_device_info(self, _timeout: float) -> DeviceInfo:
         self._require_open()
         self.device_info_threads.append(threading.current_thread().name)
@@ -240,7 +242,7 @@ class FakeRuntime:
         self._require_open()
         self.recover_count += 1
 
-    def get_capabilities(self):
+    def _get_profile(self):
         self.capabilities_get_count += 1
         return self.capabilities
 
@@ -306,6 +308,7 @@ class DeviceBuilder:
         self.runtime_factories.append(factory)
         options = {
             "model": configuration.model,
+            "protocol": configuration.declared_capabilities.protocol,
             "transport": object(),
             "config": configuration.device_config,
             "runtime_factory": factory,

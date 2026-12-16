@@ -23,7 +23,7 @@ from .discovery_deployment import (
     save_deployment,
     select_hands,
 )
-from .discovery_diagnostics import exception_details
+from .discovery_diagnostics import exception_details, exception_summary
 from .executor import MultiThreadedExecutor
 from .node import (
     CALLBACK_GROUPS_PER_HAND,
@@ -237,7 +237,7 @@ def prepare_discovery_startup(
 
     read = lambda name: container.get_parameter(name).value
     mode = read("discovery_mode")
-    container.get_logger().info(
+    container.get_logger().debug(
         f"preparing discovery mode={mode} "
         f"deployment_config={read('deployment_config')!r} "
         f"output={read('discovery_output')!r}"
@@ -268,6 +268,7 @@ def prepare_discovery_startup(
         parameters=json_mapping(read("driver_parameters_json")),
         namespace_prefix=container.get_namespace() if mode == "multi" else "",
         emit=container.get_logger().info,
+        debug=container.get_logger().debug,
     )
     if target is not None:
         save_deployment(target, deployment_from_selection(config, selected, autostart))
@@ -344,9 +345,13 @@ def main(args: list[str] | None = None) -> None:
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     except Exception as error:
+        if container is not None:
+            container.get_logger().debug(
+                f"startup failed: stage={stage} {exception_details(error)}"
+            )
         _log_cleanup_error(
             None if container is None else container.get_logger(),
-            f"startup failed: stage={stage} {exception_details(error)}",
+            f"startup failed: {exception_summary(error)}; enable DEBUG logging for details",
         )
         raise SystemExit(1) from error
     finally:

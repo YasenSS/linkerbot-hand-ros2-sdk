@@ -26,7 +26,7 @@ for missing packages and [updates](update.md) for incorrect SDK paths or inconsi
 ## DDS crashes or intermittent offline test timeouts
 
 Run offline tests in a separate terminal and an unused discovery domain; see
-[local checks](https://github.com/linker-bot/linkerbot-hand-ros-sdk/blob/main/DEVELOPMENT.md). Driver pytest defaults to `ROS_DOMAIN_ID=87`
+[local checks](https://github.com/linker-bot/linkerbot-hand-ros2-sdk/blob/main/DEVELOPMENT.md). Driver pytest defaults to `ROS_DOMAIN_ID=87`
 and `ROS_LOCALHOST_ONLY=1`, preserves explicit settings, and checks for other ROS
 nodes before testing. Parallel workers need separate domains. This isolates test
 discovery; it does not establish the cause of a native DDS crash.
@@ -67,7 +67,6 @@ a timeout is reported as incomplete cleanup and does not force resource release.
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once /linkerbot_hand/capabilities
 ros2 param get /linkerbot_hand angles_hz
 ros2 param get /linkerbot_hand angle_feedback
 ros2 param get /linkerbot_hand force_hz
@@ -76,21 +75,18 @@ ros2 param get /linkerbot_hand publish_rate_hz
 
 Use compatible best-effort subscriptions. Most channels except angles default to no polling,
 but command responses can still update caches. `publish_rate_hz=0` pauses publication;
-a positive value controls idle validity checks while new cache revisions wake publication
-immediately. A validity change with the same sequence is not a new device sample.
+a positive value controls idle cache checks while new cache revisions wake publication
+immediately. Repeated cache reads do not create a new acquisition or publication.
 
 Inspect requested/achieved rates, completed reads, feedback samples, timeouts, age,
 route misses and bus errors in diagnostics. The [benchmark guide](frequency_benchmark.md) distinguishes transport, device and ROS rates.
 
 ## Missing query, service or angle representation
 
-Inspect current capabilities and `firmware_unsupported_telemetry`. Repeated optional-query
-failures can disable that telemetry while retaining the connection; reconnecting probes it
-again. If every request fails, check the bus and power first. Service availability follows
+Inspect the query error and diagnostics. Repeated failures pause only that automatic polling channel; active reads or reapplying rates retry it without changing device capabilities. If every request fails, check the bus and power first. Service availability follows
 model capabilities, and successful cached reads still require source/validity/time checks.
 
-False `percent_valid` or `physical_rad_valid` means there is no trusted mapping for
-that representation. A placeholder zero is not a measurement; raw retains the original response.
+Explicit percent/rad requests reject unavailable mappings. Raw remains available; private driver metadata describe mapping support.
 
 ## Rejected, superseded or nonmoving commands
 

@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
-from linkerbot_hand import DeviceCapabilities
-from rcl_interfaces.msg import SetParametersResult
+from linkerbot_hand.capabilities.types import DeviceCapabilities
+from rcl_interfaces.msg import ParameterDescriptor, SetParametersResult
 from rclpy.lifecycle import LifecycleNode
 from rclpy.parameter import Parameter
 
@@ -19,8 +19,15 @@ from .driver_config import (
 )
 
 PARAMETER_DEFAULTS = {
+    "publish_joint_states": False,
+    "publish_command_history": False,
     "model": "l6",
     "side": "left",
+    "protocol": "",
+    "hop_transport": "",
+    "hop_request_id": -1,
+    "hop_brs": False,
+    "o30_tactile_batch_reads": True,
     "transport_json": '{"backend":"socketcan","channel":"can0"}',
     "command_rate_hz": 250.0,
     "discrete_queue_capacity": 16,
@@ -37,6 +44,7 @@ PARAMETER_DEFAULTS = {
     "recovery_retry_delay_s": 0.2,
     "publish_rate_hz": 100.0,
     "diagnostic_rate_hz": 1.0,
+    "diagnostics_verbose": False,
     "angles_hz": 100.0,
     "angle_feedback": "adaptive",
     "speeds_hz": 0.0,
@@ -48,6 +56,14 @@ PARAMETER_DEFAULTS = {
     "force_fd_hz": 0.0,
     "force_fds_hz": 0.0,
     "force_px_hz": 0.0,
+    "force_xyz_hz": 0.0,
+    "force_xs_hz": 0.0,
+    "force_ys_hz": 0.0,
+    "force_zs_hz": 0.0,
+    "force_t_hz": 0.0,
+    "force_x_hz": 0.0,
+    "force_y_hz": 0.0,
+    "force_z_hz": 0.0,
     "temperature_hz": 0.0,
     "current_hz": 0.0,
     "faults_hz": 0.0,
@@ -70,7 +86,11 @@ def declare_driver_parameters(
     """Declare the complete HandDevice 1.0 parameter surface."""
 
     for name, value in PARAMETER_DEFAULTS.items():
-        node.declare_parameter(name, (defaults or {}).get(name, value))
+        node.declare_parameter(
+            name,
+            (defaults or {}).get(name, value),
+            ParameterDescriptor(read_only=name == "publish_joint_states"),
+        )
 
 
 def prepare_parameter_update(

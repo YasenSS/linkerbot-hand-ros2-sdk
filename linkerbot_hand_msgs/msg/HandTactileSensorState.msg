@@ -1,2 +1,0 @@
-HandTactileSensor[] sensors
-SampleMetadata meta

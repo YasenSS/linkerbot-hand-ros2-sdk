@@ -62,7 +62,7 @@ def test_observer_cannot_keep_inactive_driver_ready(readiness_rig):
     assert driver.trigger_deactivate() == TransitionCallbackReturn.SUCCESS
     spin_until(executor, lambda: not client.is_ready())
     # Old logic passed with exactly this verified cache and third-party count.
-    assert client._capabilities.identity.verified
+    assert client._description.verified
     assert client._angle_publisher.get_subscription_count() > 0
     with pytest.raises(RuntimeError, match="not active"):
         client.set_percent_angles([50.0] * 6)

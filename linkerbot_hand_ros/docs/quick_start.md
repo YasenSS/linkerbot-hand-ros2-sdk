@@ -52,7 +52,7 @@ colcon reuses Ubuntu-provided setuptools/wheel. Do not upgrade setuptools with p
 
 ## 2. Install the latest main sources
 
-Clone the sources from GitHub. Install Transport before Hand Python, then build ROS messages,
+Gitea access is required. Install Transport before Hand Python, then build ROS messages,
 driver and GUI together. Existing checkouts use the [update guide](update.md).
 
 ```bash
@@ -67,7 +67,7 @@ python -m pip install -e './linkerbot-transport[all]' -e ./linkerbot-hand
 mkdir -p "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 cd "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 git clone --branch main --depth 1 \
-  https://github.com/linker-bot/linkerbot-hand-ros-sdk.git linkerbot-hand-ros
+  https://github.com/linker-bot/linkerbot-hand-ros2-sdk.git linkerbot-hand-ros
 ```
 
 The local directory `linkerbot-hand` contains the `linkerbot-hand-python-sdk` repository;
@@ -76,9 +76,7 @@ its Python distribution is named `linkerbot-hand`.
 ## 3. Build and verify
 
 Build in a terminal with ROS and the venv loaded. rosdep installs system dependencies
-from all three package manifests, including RViz, Joint State Publisher GUI and
-Robot State Publisher. URDF and mesh assets are separate; prepare them using the GUI
-resource instructions below.
+from all three package manifests. Optional 3D models can be installed from the Web console.
 
 ```bash
 cd "$HOME/linkerbot_${ROS_DISTRO}_ws"
@@ -96,7 +94,7 @@ ros2 interface show linkerbot_hand_msgs/msg/HandJointCommand
 ```
 
 Confirm rosdep succeeds and all three package prefixes point to this workspace.
-The GUI executable list should include `linkerbot_hand_gui o6_gui_bridge`, and the
+The GUI executable list should include `linkerbot_hand_gui hand_web`, and the
 message definition should display successfully. These checks perform no device I/O
 and open no graphical windows. Resolve every rosdep error; a `pkg_resources` deprecation warning alone is not a failure.
 CMake explicitly uses the active Python interpreter to match the ROS ABI.
@@ -128,7 +126,7 @@ or `jazzy` / Python 3.12. Load only one distribution per terminal. Open a fresh
 terminal when switching, and keep separate venvs, workspaces and build outputs.
 After loading either environment, use the same driver and state commands below.
 
-For O6 visualization, follow [O6 GUI](gui.md) to prepare model assets. Command-line use needs no model assets.
+For O6 visualization, follow [Web console](gui.md) to prepare model assets. Command-line use needs no model assets.
 
 ## 5. Connect one hand
 
@@ -147,12 +145,10 @@ In another terminal, load the same environment and read:
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-Expect `active`, `identity.verified=true` and angle `meta.valid=true`, `stale=false`.
-`joint_names` defines vector order; raw, percent and physical radians have separate validity masks.
+Expect `active`, `verified device identity` and a nonzero angle meta.sequence. Check acquisition freshness and generation. Array order comes from client.joint_names; see [message migration](messages.md).
 
 ## 6. Finish or continue
 
@@ -165,6 +161,6 @@ ros2 lifecycle set /linkerbot_hand cleanup
 
 Exit launch with Ctrl+C. Deactivation alone retains the connection; cleanup closes it.
 Continue with [model features](models.md), [command examples](examples.md), or the
-[O6 GUI](gui.md).
+[Web console](gui.md).
 
 [Back to overview](getting_started.md) · [简体中文](zh/quick_start.md)

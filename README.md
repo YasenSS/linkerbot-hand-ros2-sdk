@@ -6,11 +6,9 @@ This repository contains four independently discoverable ROS 2 packages:
 
 - [`linkerbot_hand_msgs`](./linkerbot_hand_msgs): typed messages and services.
 - [`linkerbot_hand_ros`](./linkerbot_hand_ros): the Lifecycle driver and tools.
-- [`linkerbot_hand_ros_cpp`](./linkerbot_hand_ros_cpp): a C++ SDK Lifecycle
-  driver sharing the existing message/service contracts. See its README for
-  build instructions, startup and offline validation.
-- [`linkerbot_hand_gui`](./linkerbot_hand_gui): O6 URDF slider preview and safe
-  ROS 2 control bridge.
+- [`linkerbot_hand_ros_cpp`](./linkerbot_hand_ros_cpp): the C++ SDK Lifecycle
+  driver and offline validation tools.
+- [`linkerbot_hand_gui`](./linkerbot_hand_gui): browser console for ROS hand drivers.
 
 ## Quick Start
 
@@ -39,10 +37,7 @@ and a separate workspace for each ROS distribution.
 [ROS API](linkerbot_hand_ros/docs/ros_api.md) ·
 [Update sources](linkerbot_hand_ros/docs/update.md)
 
-The O6 URDF slider GUI is documented in
-[`linkerbot_hand_gui/README.md`](./linkerbot_hand_gui/README.md). It uses the
-URDF and meshes from `linker-sim-assets`; install Git LFS and set
-`LINKERBOT_HAND_ASSETS_ROOT` before launching it.
+Open the [Web console](linkerbot_hand_ros/docs/gui.md) with `ros2 launch linkerbot_hand_gui hand_gui.launch.py`.
 
 Project-specific validation commands are documented in [Development checks](DEVELOPMENT.md).
 

@@ -4,7 +4,7 @@ Waits establish driver readiness and observe protocol command results. The ownin
 
 ## Readiness conditions
 
-Readiness requires verified capability metadata, a fresh `get_state` response
+Readiness requires verified driver metadata, a fresh `get_state` response
 reporting **active** from the specified driver, and that driver's command
 subscription in the ROS graph. A recorder or another observer on the command
 topic cannot make the client ready. Lifecycle transitions invalidate outstanding
@@ -65,3 +65,38 @@ describes protocol progress, not mechanical target arrival.
 Inspect the returned stage for failure or supersession; receiving a terminal status alone does not prove success.
 
 [Back to overview](getting_started.md) · [简体中文](zh/client_waits.md)
+
+## Selective clients
+
+`HandCommandClient(node, root, command_semantics=("angles",))` selects only angle commands. With the default selection, raw command publishers are created after verified driver metadata arrives, and only for supported commands. A driver metadata update removes publishers for commands the driver no longer supports. The async wait timer is created on the first wait, so clients that only publish do not run an idle wait timer. The client reuses its subscriptions for status observers; callbacks run outside the cache lock and must stay short.
+
+## Configuration service calls
+
+`HandCommandClient` handles only angles, speeds, current limits, torque limits and
+supported torque/mode commands. Configuration methods for accelerations, motion
+times, limit compensation and gains are removed; use their `set_*` ROS services.
+The driver exposes only supported services. Keep a service client for repeated calls:
+
+```python
+from rclpy.callback_groups import ReentrantCallbackGroup
+from linkerbot_hand_msgs.srv import SetRawValues
+
+config_group = ReentrantCallbackGroup()  # Retain with the owning node.
+setter = node.create_client(
+    SetRawValues,
+    f"{driver_root}/set_accelerations",
+    callback_group=config_group,
+)
+# Call while the node is spinning; raw_values must match the model's full array.
+if setter.service_is_ready():
+    future = setter.call_async(SetRawValues.Request(raw=list(raw_values)))
+    # In a done callback, check future.result().accepted/error_code first.
+    # A successful response supplies command_id, not CommandPublication.
+```
+
+Do not block an executor callback or nest spinning. If a final result is needed,
+subscribe to `command/status` before submission and retain a bounded cache of recent
+statuses: completion may arrive before the service response. Match `command_id`
+from the accepted response (`client_id=0`), rather than the client's own user_sequence
+waits. Dispatch is terminal when ACK is unsupported; ACK does not mean mechanical
+arrival. Configuration calls do not implicitly save Flash.

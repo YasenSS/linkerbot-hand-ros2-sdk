@@ -1,101 +1,51 @@
-# O6 图形界面
+# ROS 2 灵巧手 Web 上位机
 
-[ROS 使用手册](../linkerbot_hand_ros/README_zh.md) · [安装与构建](../linkerbot_hand_ros/docs/zh/quick_start.md)
-
-通过 URDF 滑块预览 O6，并通过 ROS bridge 控制实机。GUI 不打开 CAN 或创建 `HandDevice`，
-设备 I/O 由驱动负责；支持左右 O6，不提供其他型号或指尖拖动/IK。
-
-## 准备模型资源
-
-URDF、decoder 和 mesh 来自 [linker-sim-assets](https://github.com/linker-bot/linker-sim-assets)。
-安装 Git LFS 并取得完整资源：
+在已加载 ROS 和工作区环境的终端启动。网页及三维渲染组件随包安装，操作电脑只需要浏览器。
 
 ```bash
-sudo apt install -y git-lfs
-git lfs install
-git clone --branch main https://github.com/linker-bot/linker-sim-assets.git ~/linker-sim-assets
-git -C ~/linker-sim-assets lfs pull
-export LINKERBOT_HAND_ASSETS_ROOT=~/linker-sim-assets/src/linker_robot_assets/assets
+ros2 launch linkerbot_hand_gui hand_gui.launch.py
 ```
 
-也可安装包含资源的 `linker_robot_assets` 包，让启动器调用其 `asset_root()`；
-显式 `assets_root` 优先。GUI 不复制模型资源；预览和实机模式均优先使用完整 visual GLB，
-缺失或下载不完整时依次尝试同名 OBJ、对应碰撞 OBJ。回退模型的材质或几何可能不完整，
-完整外观仍需下载 Git LFS 资源。
-O6 右手拇指 GLB 的缺失颜色槽会在用户缓存副本中补齐，不修改资源仓库。
+打开 http://127.0.0.1:7091 。上位机会等待同一 ROS_DOMAIN_ID 下的驱动，按完整节点名显示多只手。启动、选中设备和重新连接时均不会发送运动目标。查看角度和触觉使用已有驱动的状态话题，调整查询频率会修改该驱动的参数。查询频率不设固定上限，输入有限非负数，0 表示关闭；实际完成频率显示在通信诊断中。拖动滑块向所选设备发送目标。
 
-## 仅预览
+滑块发送不设固定频率上限：每只手最多一个请求在途，等待期间只保留最新目标，上次请求完成后立即发送。停止编辑后停止发送，暂停或断开清空待发目标，失败不自动重试。
 
-每个终端先[加载环境](../linkerbot_hand_ros/docs/zh/quick_start.md#4-每个终端加载环境)。
-`preview_only:=true` 只启动 URDF、独立滑块窗口和 RViz，无需设备，也不加载 SDK 或创建 bridge：
+如需同时启动驱动并发现设备，可运行以下命令。多手机制默认写出当前目录的 hands.yaml，指定 output 可选择新的保存路径。关闭这个 launch 会一并停止它启动的驱动；单独启动上位机时，关闭网页服务只释放自身的 ROS 和 HTTP 资源。
 
 ```bash
-ros2 launch linkerbot_hand_gui hand_gui.launch.py \
-  side:=right \
-  assets_root:="$HOME/linker-sim-assets/src/linker_robot_assets/assets" \
-  preview_only:=true
+ros2 launch linkerbot_hand_gui hand_gui.launch.py start_drivers:=true
 ```
 
-此模式输出 `/linkerbot_hand_gui/preview_joint_states`，没有命令发布器或控制启用服务。
+端口可通过 port:=7092 修改。关节与触觉控制可独立使用；有可用三维模型的型号可在页面点击“获取模型”。模型安装在运行上位机的电脑上。支持 L6、O6、L20Lite、L30、O30 的左右手模型；O30 按 SDK 关节名绑定 20 个 URDF 关节，随有效角度反馈更新，弯曲关节 raw=0 伸直、raw=255 弯曲到底。模型姿态按 raw 与 URDF 限位近似显示，不代表标定后的物理角度。
 
-## 连接实机
-
-终端一启动 O6 驱动，型号、侧别和通道必须匹配设备：
+如果驱动 launch 报 `No module named linkerbot_hand`，请先加载安装了 Hand SDK 的虚拟环境和工作区。系统提供的 ros2 脚本可能固定使用系统 Python，可用虚拟环境的解释器运行：
 
 ```bash
-ros2 launch linkerbot_hand_ros hand.launch.py \
-  model:=o6 side:=right \
-  transport_json:='{"backend":"socketcan","channel":"can1"}'
+python /opt/ros/"$ROS_DISTRO"/bin/ros2 launch linkerbot_hand_ros multi_hand.launch.py discover:=true
 ```
 
-终端二启动 GUI：
+开发前端时，在 frontend/ 下执行 npm ci、npm test 和 npm run build，再重新构建 ROS 包。
 
-```bash
-ros2 launch linkerbot_hand_gui hand_gui.launch.py \
-  side:=right \
-  assets_root:="$HOME/linker-sim-assets/src/linker_robot_assets/assets" \
-  driver_name:=/linkerbot_hand
-```
+## 查看触觉数据
 
-普通模式创建 bridge，但控制默认关闭；滑块只更新目标模型，实际模型显示角度反馈。
-确认空间、O6 身份/侧别、active 状态和新鲜角度后，在第三个终端启用控制：
+在设备列表选中目标手，打开触觉面板并启用触觉查询。使用已有驱动时，请在同一 ROS 域单独启动 Web 上位机。MiniCAN FD 的连接和采集参数见 [O30 触觉教程](../linkerbot_hand_ros/docs/zh/yuanchu.md)。
 
-```bash
-ros2 service call /o6_gui_bridge/set_control_enabled std_srvs/srv/SetBool '{data: true}'
-```
+元触 `TSSP_YC` 提供每指 19 个 XYZ 点和设备上报的各轴合力。华威科面板按设备描述符显示 `fn` 阵列及可用的标量字段。选择手指和测点可核对对应数据。未显示数据时，可用 `ros2 topic list -t` 查找目标驱动的 `state/force_xyz`、`state/force_fn` 等独立字段话题，再用 `ros2 topic hz` 检查该话题是否持续发布。
 
-**启用后再次移动滑块才产生实机目标。** 接受的新目标按 `command_rate_hz` 持续发送，
-仅保留最新目标。第一条滑块消息建立基线；时间戳、数组重排、非控制关节变化和限位外等效值
-不算新的控制目标。静止广播仍更新预览。
+支持类型哈希的 ROS 版本会校验触觉消息哈希；Humble 没有端点类型哈希时，收到配套驱动的内部设备描述，并核对消息类型和节点归属后订阅。驱动与 Web 须使用同一版消息工作区；明确不匹配的哈希不会降级绕过校验。
 
-停止控制：
+### 当前角度收发测试
 
-```bash
-ros2 service call /o6_gui_bridge/set_control_enabled std_srvs/srv/SetBool '{data: false}'
-```
+设备信息页提供默认关闭的“自适应当前角度收发测试”。先设置角度和触觉频率，再开启测试；仅支持角度命令回包包含实测状态的设备。测试在 ROS 驱动线程中复用 SDK 的 `get_snapshot()`、`set_angles()` 和命令完成等待，每次发送最新有效原始角度，最多一条测试命令在途，不补发历史目标。现有 `adaptive` 反馈策略按需要补充查询；它自身不会自动发送位置命令。
 
-停用会清除发送目标，重新启用后须再次移动滑块。驱动失活、就绪证据过期、角度无效、
-超过 2 秒无反馈或连接代次变化都会解除发送资格；异常期间编辑只更新预览，恢复后不补发。
-驱动就绪检查与[客户端](../linkerbot_hand_ros/docs/zh/client_waits.md)一致。
-关闭 GUI 后按[驱动关闭流程](../linkerbot_hand_ros/docs/zh/configuration.md#lifecycle-行为)释放设备。
+测试线程的目标发送节拍直接跟随已应用的 `angles_hz`，不再与 `command_rate_hz` 取较小值。SDK 下层仍按驱动启动参数 `command_rate_hz` 调度控制命令，默认 250 Hz，暂不支持运行时修改；因此提高 `angles_hz` 不保证实际发送超过该上限。SDK 调度与配置方式留待后续统一处理，本次仅移除测试线程的重复节流。
 
-## 话题与显示语义
+测试周期包含姿态读取与校验。轻微唤醒延迟沿用 SDK 的有界修正，最多修正 250 微秒且不超过半个周期；超过一个周期的延迟直接丢弃。仍然每次确认后才发送下一条，不积攒历史目标。连续新鲜反馈复用采样证据进行校验；启动或长时间停顿后重新检查完整健康状态。
 
-| 话题 | 用途 |
-| --- | --- |
-| `/linkerbot_hand_gui/raw_target_joint_states` | 滑块原始 URDF 弧度 |
-| `/linkerbot_hand_gui/target_joint_states` | 目标模型 TF |
-| `/linkerbot_hand_gui/actual_joint_states` | 反馈模型 TF |
-| `<driver>/capabilities`、`<driver>/state/angles` | 校验能力及实际 percent 状态 |
-| `<driver>/command/angles` | 显式启用且就绪、反馈有效时发布 percent 目标 |
+页面分别显示测试命令确认率与角度总反馈率，总反馈包括查询及命令回传，不能当作控制命令完成率。最多一条命令在途，确认耗时超过目标周期时不补发积压周期。修改目标频率需先关闭测试，应用频率后再开启。测试会发送真实位置命令，不会自动使能、切换协议或写 Flash。
 
-Bridge 核对 O6、左右手和六个关节名称/顺序。URDF 限位用于显示和 percent 映射，
-真实命令范围仍以 capability 为准。没有 `physical_rad` 时，模型姿态是 percent 到 URDF
-限位的几何映射，不代表实测物理弧度。
+开启测试期间，手动控制、设备管理操作和通信配置互斥；先关闭测试再操作。浏览器每秒续租，五秒未续租、反馈过期、代次变化或命令失败后停止继续发送，已提交的一条命令仍需有界排空。失败不会因续租自动重启，须先关闭开关；驱动重新激活前也须将 `angle_echo_test` 设为 `false`。关闭测试保留原查询计划。
 
-## 显示排障
+ROS 2 可通过现有参数接口设置 `angle_echo_test:=true/false`。直接开启时也须每秒重复设置 `true` 续租，五秒不续租会停止；这个参数只控制 ROS 测试源，SDK 公共 API 没有增加。旧驱动未声明该参数时，Web 会禁用此开关。
 
-空白 RViz 先检查 mesh 错误并执行 `git -C ~/linker-sim-assets lfs pull`。
-若模型缺少材质或仅显示碰撞几何，检查是否因 GLB 不完整而回退到 OBJ。
-滑块是独立的 `Joint State Publisher` 窗口，
-不在 RViz 面板内；找不到时检查其他屏幕。启动器已使用 Qt XCB 后端。
+设备能力配置仅供配套组件内部使用，不提供面向用户的能力树或完整 JSON 展示。设备信息页通过 `device_info` 显示序列号与版本，控制和触觉页面只接收实际需要的布局。更新后须同时重建消息包、驱动和 Web。

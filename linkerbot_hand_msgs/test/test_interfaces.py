@@ -1,43 +1,43 @@
 from builtin_interfaces.msg import Time
 from rclpy.serialization import deserialize_message, serialize_message
+from std_msgs.msg import Header
 
 from linkerbot_hand_msgs.msg import (
-    CommandCapability,
-    HandCapabilities,
+    ForceSensorValue,
     HandCommandStatus,
     HandCommandStatusBatch,
+    HandDeviceDescription,
+    HandDeviceInfo,
+    HandForceField,
     HandJointCommand,
     HandJointState,
-    HandNormalForceResultant,
-    HandTactileField,
-    HandTactileSensor,
-    HandTactileSensorState,
-    HandTelemetry,
-    SampleMetadata,
-    TactileMatrix,
+    HandStallProtectionState,
+    HandStateTelemetry,
+    RawCommandSpec,
+    SensorInfo,
 )
-from linkerbot_hand_msgs.srv import Recover, SetRawValues, SubmitCommand
+from linkerbot_hand_msgs.srv import (
+    GetRawValues,
+    GetStallProtection,
+    Recover,
+    SetRawValues,
+    SubmitCommand,
+)
 
 
-def test_capabilities_serialize_feedback_support_independently_of_ack():
-    message = HandCapabilities(
-        commands=[
-            CommandCapability(
-                semantic="angles", ack_support="unsupported", returns_current_state=True
-            ),
-            CommandCapability(
-                semantic="limit_compensations",
-                ack_support="supported",
-                returns_current_state=False,
-            ),
-        ]
+def test_private_description_roundtrips_control_and_feedback_metadata():
+    message = HandDeviceDescription(
+        model="O6",
+        angle_command_feedback=True,
+        commands=[RawCommandSpec(semantic="speeds")],
     )
-
-    decoded = deserialize_message(serialize_message(message), HandCapabilities)
-
-    assert decoded == message
-    assert decoded.commands[0].returns_current_state
-    assert not decoded.commands[1].returns_current_state
+    assert (
+        deserialize_message(serialize_message(message), HandDeviceDescription)
+        == message
+    )
+    assert message.angle_command_feedback
+    assert "identity" not in message.get_fields_and_field_types()
+    assert "revision" not in message.get_fields_and_field_types()
 
 
 def test_joint_command_requires_an_explicit_value_representation():
@@ -54,60 +54,6 @@ def test_joint_command_requires_an_explicit_value_representation():
     assert command.client_id == 17
     assert command.user_sequence == 7
     assert command.publisher_stamp == Time(sec=12, nanosec=34)
-
-
-def test_joint_state_keeps_raw_percent_and_physical_validity_separate():
-    state = HandJointState(
-        joint_names=["thumb_flex", "thumb_abd"],
-        raw=[255.0, 128.0],
-        percent=[100.0, 50.2],
-        percent_valid=[True, True],
-        physical_rad=[0.0, 0.0],
-        physical_rad_valid=[False, False],
-        meta=SampleMetadata(
-            sequence=3,
-            age_s=0.002,
-            valid=True,
-            stale=False,
-            connection_generation=2,
-            origin=SampleMetadata.ORIGIN_DEVICE_RESPONSE,
-            within_declared_range=True,
-        ),
-    )
-
-    assert list(state.raw) == [255.0, 128.0]
-    assert list(state.percent) == [100.0, 50.2]
-    assert not any(state.physical_rad_valid)
-    assert state.meta.connection_generation == 2
-
-
-def test_telemetry_declares_configuration_and_measurement_origin():
-    configured = HandTelemetry(
-        semantic="configured_speeds",
-        channel_names=["thumb_flex"],
-        raw=[128.0],
-        raw_unit="count",
-        device_measured=False,
-        device_queried=False,
-    )
-
-    assert configured.semantic == "configured_speeds"
-    assert configured.device_measured is False
-    assert configured.device_queried is False
-
-
-def test_tactile_matrix_preserves_optional_sensor_online_state():
-    matrix = TactileMatrix(
-        finger_name="thumb",
-        rows=1,
-        columns=2,
-        raw=[1.0, 2.0],
-        has_online=True,
-        online=False,
-    )
-
-    assert matrix.has_online is True
-    assert matrix.online is False
 
 
 def test_command_status_does_not_conflate_dispatch_with_acknowledgement():
@@ -144,55 +90,87 @@ def test_admin_services_return_structured_acceptance_and_errors():
     assert recover.error_code == "timeout"
 
 
-def test_capability_contract_exposes_firmware_degradation_and_parameter_save():
-    capabilities = HandCapabilities(
-        firmware_unsupported_telemetry=["force"],
+def test_read_services_roundtrip_headers_and_raw_arrays_without_metadata():
+    header = Header(stamp=Time(sec=7, nanosec=123))
+    raw = GetRawValues.Response(success=True, header=header, raw=[1.0, 2.0])
+    stall = GetStallProtection.Response(
+        success=True, header=header, detection_times=[72.0], hold_currents=[255.0]
     )
-    capabilities.operations.save_parameters = True
-    capabilities.operations.acknowledged_operations = ["save_parameters"]
+    common = {"success", "header", "error_code", "message"}
+    assert set(raw.get_fields_and_field_types()) == common | {"raw", "unit"}
+    assert set(stall.get_fields_and_field_types()) == common | {
+        "detection_times",
+        "thresholds",
+        "hold_currents",
+        "detection_times_unit",
+        "thresholds_unit",
+        "hold_currents_unit",
+    }
+    for response in (raw, stall):
+        assert (
+            deserialize_message(serialize_message(response), type(response)) == response
+        )
+    assert not stall.thresholds
 
-    assert capabilities.firmware_unsupported_telemetry == ["force"]
-    assert capabilities.operations.save_parameters
-    assert capabilities.operations.acknowledged_operations == ["save_parameters"]
+
+def test_private_description_tracks_temporarily_blocked_queries():
+    message = HandDeviceDescription(tactile_state="undiscovered", enable=True)
+    assert message.tactile_state == "undiscovered" and message.enable
 
 
-def test_descriptor_tactile_messages_carry_semantic_fields_and_raw_bytes():
-    field = HandTactileField(
-        semantic="FnS",
-        data_type="U16",
-        element_count=1,
-        byte_offset=0,
-        byte_length=2,
-        component_count=1,
-        values=[42.0],
+def test_stall_snapshot_roundtrips_flat_values_without_public_sample_metadata():
+    message = HandStallProtectionState(
+        header=Header(stamp=Time(sec=0)),
+        detection_times=[1.0],
+        thresholds=[2.0],
+        hold_currents=[3.0],
     )
-    sensor = HandTactileSensor(
-        finger_name="thumb",
-        sensor_type="TSSP_JZG",
-        data_unit="g",
-        data_range=255,
-        maximum_rows=10,
-        maximum_columns=7,
-        descriptor="FnS_U16_1;Fn_U8_70",
-        total_data_length=72,
-        fields=[field],
-        raw_bytes=[0] * 72,
+    assert deserialize_message(serialize_message(message), type(message)) == message
+    assert list(message.get_fields_and_field_types()) == [
+        "header",
+        "detection_times",
+        "detection_times_unit",
+        "thresholds",
+        "thresholds_unit",
+        "hold_currents",
+        "hold_currents_unit",
+    ]
+
+
+def test_sensor_info_roundtrips_static_layout_separately_from_values():
+    message = SensorInfo(
+        sensor_name="thumb",
+        sensor_type="TSSP_YC",
+        rows=2,
+        columns=3,
+        layout=[0, 1, 0, 1, 0, 1],
+        fields=["xyz"],
+        units=["0.01N"],
     )
-    state = HandTactileSensorState(sensors=[sensor])
-
-    assert state.sensors[0].sensor_type == "TSSP_JZG"
-    assert state.sensors[0].fields[0].semantic == "FnS"
-    assert list(state.sensors[0].fields[0].values) == [42.0]
-    assert len(state.sensors[0].raw_bytes) == 72
+    assert deserialize_message(serialize_message(message), type(message)) == message
+    assert "sensor_type" not in ForceSensorValue.get_fields_and_field_types()
 
 
-def test_force_resultant_message_aligns_names_values_and_units():
-    resultant = HandNormalForceResultant(
-        finger_names=["thumb", "index"],
-        normal_force_resultant=[3.0, 7.0],
-        units=["g", "g"],
-    )
+def test_force_sensor_roundtrip_keeps_slots_and_zero():
+    msg = HandForceField(sensors=[ForceSensorValue(), ForceSensorValue(raw=[0.0])])
+    assert deserialize_message(serialize_message(msg), type(msg)) == msg
 
-    assert list(resultant.finger_names) == ["thumb", "index"]
-    assert list(resultant.normal_force_resultant) == [3.0, 7.0]
-    assert list(resultant.units) == ["g", "g"]
+
+def test_migrated_message_fields_are_ordered():
+    for cls in (HandJointState, HandStateTelemetry):
+        assert list(cls.get_fields_and_field_types()) == ["header", "unit", "raw"]
+        assert cls.get_fields_and_field_types()["unit"] == "string"
+        msg = cls(raw=[0.0])
+        assert msg.unit == ""
+        assert deserialize_message(serialize_message(msg), cls) == msg
+    assert not {"header", "meta"} & HandDeviceInfo.get_fields_and_field_types().keys()
+    assert list(HandForceField.get_fields_and_field_types()) == [
+        "header",
+        "rows",
+        "cols",
+        "units",
+        "layout",
+        "fields",
+        "sensors",
+    ]
+    assert list(ForceSensorValue.get_fields_and_field_types()) == ["raw"]

@@ -1,0 +1,56 @@
+export type Reading = number | null;
+export interface Meta {
+  collected_at: { sec: number; nanosec: number };
+  sequence: string; connection_generation: string;
+}
+export interface Range { minimum: number; maximum: number; integer_only: boolean; has_step: boolean; step: number }
+export interface Joint {
+  index: number; name: string; raw_angle_range: Range;
+  percent_mapping: { supported: boolean; raw_at_zero: number; raw_at_hundred: number };
+}
+export interface DeviceDescription {
+  connection_generation: string; verified: boolean; model: string; side: string;
+  protocol: string; transport: string; angle_command_feedback: boolean;
+  actions: string[]; joints: Joint[];
+  streams: { semantic: string; stale_after_s: number }[];
+  sensors: SensorLayout[];
+}
+export interface DeviceInfo {
+  serial_number: string; sensor_variant: string; reported_side: string;
+  firmware_version?: { text: string }; mechanical_version?: { text: string };
+}
+export interface AngleData {
+  meta: Meta; raw: Reading[]; unit?: string;
+}
+export interface ForceSensor { raw: Reading[] }
+export interface TactileFieldLayout { semantic: string; encoding: string; unit: string; element_count: number; component_count: number; rows: number; columns: number }
+export interface Payload { meta: Meta; header?: { stamp: Meta["collected_at"]; frame_id: string }; unit?: string; units?: string[]; rows?: number; cols?: number; layout?: number[]; sensors?: ForceSensor[]; raw?: Reading[] }
+export interface Stream<T = Payload> { data: T; age_s: number | null; stale: boolean; query_disabled?: boolean }
+export interface Model {
+  available: boolean; reason?: string; urdf_url?: string; revision?: string;
+  binding?: { index: number; joint: string; lower: number; upper: number; raw_minimum?: number; raw_maximum?: number }[];
+  tactile_links?: Record<string, string>; pose_note?: string; tactile_note?: string;
+}
+export interface CommandStatus {
+  user_sequence: string; command_id: string; client_id: string; stage: number;
+  error_message: string; error_code: string; sent_frames: number;
+}
+export interface Device {
+  faults?: { level?: number; message?: string; values?: Record<string,string>; age_s?: number };
+  tactile_history?: import("./trends").Trace[]; diagnostics?: { source?: string; age_s?: number; values?: Record<string, unknown>; message?: string };
+  detail?: boolean; id: string; epoch: string; generation: string | null; ready: boolean; paused: boolean; busy: boolean;
+  description: DeviceDescription | null; device_info?: DeviceInfo | null; model: Model;
+  target: number[] | null;
+  connection: { transport?: Record<string, unknown>; protocol?: string; angles_hz?: number; force_hz?: number; [key: string]: unknown };
+  streams: Record<string, Stream> & { angles?: Stream<AngleData> };
+  history: { meta: Meta; raw: Reading[] }[]; history_overwritten: number; statuses: CommandStatus[];
+}
+export interface Region {
+  layout?: number[]; componentCount?: number; vectorMagnitude?: boolean; yuanChuPoints?: boolean; sensorType?: string; dataType?: string; sensorRange?: number; sensorUnit?: string;
+  finger: string; label: string; field: string; source: string; values: Reading[]; rows: number; columns: number;
+  valid: boolean; stale: boolean; unit: string; meta: Meta; note: string;
+}
+
+export interface Runtime { backend: string; state: string; error?: string; diagnostics: string[] }
+
+export interface SensorLayout { sensor_name: string; sensor_type: string; data_range: number; data_unit: string; rows?: number; columns?: number; layout?: number[]; fields: TactileFieldLayout[] }

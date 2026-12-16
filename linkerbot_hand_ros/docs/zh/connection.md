@@ -25,12 +25,15 @@ sudo ip link set can0 up
 ip -details -statistics link show can0
 ```
 
-O20/L30 要求 capability 声明的数据速率。O30 使用 BRS off；capability 未约束数据段速率且
+O20/L30 要求 设备协议支持的数据速率。O30 使用 BRS off；capability 未约束数据段速率且
 JSON 未指定时，ROS 采用当前链路值，读取不到时回落到 5 Mbit/s。接口仍须启用 FD 并使用正确仲裁速率。
 
 ## 厂商适配器
 
 MiniCANFD 需安装厂商驱动及 `libcanbus.so`（Linux）或 `HCanbus.dll`（Windows）。PCAN 需安装 PCANBasic 和驱动；SLCAN FD 需确认 CANable 2.0 FD 固件。动态库位数须与 Python 进程一致。
+
+仅使用 MiniCANFD 时才需要其厂商库。`LINKERBOT_CANFD_LIB` 是自定义库路径的可选覆盖项，
+系统已安装且能找到库时无需设置。SocketCAN、PCAN、SLCAN 不依赖该变量或 MiniCANFD 库。
 
 Linux 通过 `can0` 等接口使用的适配器走 SocketCAN；Windows 的 SDK 适配器支持不代表 ROS Windows 部署已经验证。
 

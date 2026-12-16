@@ -49,7 +49,7 @@ colcon 复用 Ubuntu 提供的 setuptools/wheel，不要用 pip 升级这个构�
 
 ## 2. 安装最新 main 源码
 
-从 GitHub 克隆源码。先安装 Transport 和 Hand Python，再一起构建 ROS 消息包、驱动和 GUI。
+克隆需要 Gitea 访问权限。先安装 Transport 和 Hand Python，再一起构建 ROS 消息包、驱动和 GUI。
 已有源码目录请按[更新指南](update.md)操作。
 
 ```bash
@@ -64,7 +64,7 @@ python -m pip install -e './linkerbot-transport[all]' -e ./linkerbot-hand
 mkdir -p "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 cd "$HOME/linkerbot_${ROS_DISTRO}_ws/src"
 git clone --branch main --depth 1 \
-  https://github.com/linker-bot/linkerbot-hand-ros-sdk.git linkerbot-hand-ros
+  https://github.com/linker-bot/linkerbot-hand-ros2-sdk.git linkerbot-hand-ros
 ```
 
 本地 `linkerbot-hand` 目录对应 `linkerbot-hand-python-sdk` 仓库，Python 包名仍为 `linkerbot-hand`。
@@ -72,8 +72,7 @@ git clone --branch main --depth 1 \
 ## 3. 构建并验证
 
 在已加载 ROS 和 venv 的终端构建。rosdep 根据三个包的声明安装系统依赖，
-包括 GUI 使用的 RViz、Joint State Publisher GUI 和 Robot State Publisher。
-URDF 和 mesh 不由 rosdep 安装，按下方 GUI 资源步骤单独准备。
+包括 Web 服务的 Python 依赖。可在页面内按需安装三维模型。
 
 ```bash
 cd "$HOME/linkerbot_${ROS_DISTRO}_ws"
@@ -91,7 +90,7 @@ ros2 interface show linkerbot_hand_msgs/msg/HandJointCommand
 ```
 
 确认 rosdep 检查成功，三个 `ros2 pkg prefix` 均指向当前工作空间；GUI 可执行文件列表
-应包含 `linkerbot_hand_gui o6_gui_bridge`，消息定义应正常显示。以上检查不连接设备或打开图形窗口。
+应包含 `linkerbot_hand_gui hand_web`，消息定义应正常显示。以上检查不连接设备或打开图形窗口。
 rosdep 的实际错误必须处理，单独的 `pkg_resources` 弃用警告不代表失败。
 构建命令显式指定当前 Python，避免 CMake 选择与 ROS ABI 不匹配的解释器。
 
@@ -121,7 +120,7 @@ source ~/linkerbot_jazzy_ws/install/setup.bash
 Jazzy 应为 `jazzy` / Python 3.12。一个终端只加载一个发行版；切换时打开新终端，
 分别使用对应的 venv、工作空间和构建产物。两者加载后均按下一节启动驱动、读取状态。
 
-需要 O6 可视化时，另按 [O6 图形界面](gui.md)准备模型资源；命令行使用无需下载资源。
+需要 O6 可视化时，另按 [Web 上位机](gui.md)准备模型资源；命令行使用无需下载资源。
 
 ## 5. 连接一只手
 
@@ -138,12 +137,10 @@ ros2 launch linkerbot_hand_ros hand.launch.py discover:=true
 
 ```bash
 ros2 lifecycle get /linkerbot_hand
-ros2 topic echo --once --qos-durability transient_local /linkerbot_hand/capabilities
 ros2 topic echo --once --qos-reliability best_effort /linkerbot_hand/state/angles
 ```
 
-应看到 `active`、`identity.verified=true`，以及角度 `meta.valid=true`、`stale=false`。
-`joint_names` 给出数组顺序；raw、percent 和物理弧度分别有有效性标记。
+应看到 `active`、`设备身份已验证` 和角度 meta.sequence > 0，并检查采集时间和连接代次。数组顺序来自 client.joint_names；迁移说明见[消息字段](messages.md)。
 
 ## 6. 结束或继续
 
@@ -155,6 +152,6 @@ ros2 lifecycle set /linkerbot_hand cleanup
 ```
 
 最后在 launch 终端按 Ctrl+C。deactivate 只停止命令与轮询，cleanup 才关闭连接。
-接下来查看[型号功能](models.md)、[控制示例](examples.md)或 [O6 图形界面](gui.md)。
+接下来查看[型号功能](models.md)、[控制示例](examples.md)或 [Web 上位机](gui.md)。
 
 [返回总览](getting_started.md) · [English](../quick_start.md)

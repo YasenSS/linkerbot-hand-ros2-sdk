@@ -15,10 +15,11 @@ from linkerbot_hand import (
     DeviceInfo,
     HandSide,
     SampleMeta,
+    SampleTimestamp,
     TransportKind,
     ValidationError,
-    get_declared_capabilities,
 )
+from linkerbot_hand.capabilities.registry import get_declared_capabilities
 from linkerbot_hand.discovery import (
     AmbiguousHandError,
     DiscoveryAddress,
@@ -106,6 +107,16 @@ def test_discovered_nodes_isolate_global_identity_rules_and_keep_ros_settings():
             "/o6r/linkerbot_hand",
         ]
         assert all(node.get_parameter("use_sim_time").value for node in nodes)
+        for node, hand in zip(nodes, selected):
+            assert (
+                node.get_parameter("discovered_channel").value
+                == hand.candidate.channel.name
+            )
+            assert (
+                node.get_parameter("discovered_backend").value
+                == hand.candidate.channel.provider
+            )
+            assert node.describe_parameter("discovered_channel").read_only
         builders = [DeviceBuilder(), DeviceBuilder()]
         for node, builder in zip(nodes, builders):
             node._device_factory = builder
@@ -246,8 +257,7 @@ def _candidate(
         product_code=None,
         sensor_variant=None,
         side=caps.side,
-        raw_identity=None,
-        meta=SampleMeta.unavailable(),
+        meta=SampleMeta(1, SampleTimestamp(0, 0)),
         reported_side=side,
     )
     discovered = DiscoveryChannel(
@@ -284,7 +294,6 @@ def _candidate(
             (provider, channel),
         ),
         reported_side=side,
-        capabilities=caps,
         device_info=info,
     )
 
@@ -300,7 +309,6 @@ def _partial(candidate):
         candidate,
         status=DiscoveryStatus.PARTIAL,
         identity=replace(candidate.identity, side=None),
-        capabilities=None,
         device_info=None,
         problems=(DiscoveryProblem("missing_side", "side unavailable"),),
     )
@@ -392,6 +400,21 @@ def test_single_missing_or_partial_target_never_becomes_a_driver(candidates, err
             scan=lambda _: _report(*candidates),
             emit=lambda _: None,
         )
+
+
+@pytest.mark.parametrize("key", [None, "shared-connection"])
+def test_distinct_channels_with_optional_connection_keys(key):
+    candidates = tuple(
+        replace(c, transport=replace(c.transport, connection_key=key))
+        for c in (_candidate(), _candidate("O6", HandSide.RIGHT, "can1"))
+    )
+    report = _report(*candidates)
+    if key is None:
+        selected = select_hands(DiscoveryConfig(), scan=lambda _: report)
+        assert len(selected) == 2
+    else:
+        with pytest.raises(ValidationError, match="one physical channel"):
+            select_hands(DiscoveryConfig(), scan=lambda _: report)
 
 
 def test_multi_skips_partial_but_reports_it_and_rejects_channel_conflicts():
@@ -757,7 +780,7 @@ def test_candidate_factory_real_sdk_runtime_identity_and_dds_state(
             assert result == TransitionCallbackReturn.FAILURE
             assert not driver._active
             assert not driver._device.get_health().connected
-            assert not driver._device.get_snapshot().angles.meta.valid
+            assert driver._device.get_snapshot().angles is None
             assert all(message[0] == "identity" for message in peer.sent)
             assert driver.trigger_activate() == TransitionCallbackReturn.FAILURE
         else:
@@ -767,7 +790,7 @@ def test_candidate_factory_real_sdk_runtime_identity_and_dds_state(
                 executor.spin_once(timeout_sec=0.01)
             assert received
             assert list(received[-1].raw) == [11] * 6
-            assert driver._device.get_capabilities().identity.verified
+            assert driver._device._get_profile().identity.verified
     finally:
         if driver._active:
             driver.trigger_deactivate()

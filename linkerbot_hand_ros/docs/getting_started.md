@@ -29,12 +29,12 @@ All models provide identity and capabilities, angles, speed settings, current an
 | Model | Features |
 | --- | --- |
 | [L6](l6.md) | Angles, speeds, torque mode, gains, limit compensation, tactile data |
-| [O6](o6.md) | Angles, speeds, accelerations, tactile data, O6 GUI |
+| [O6](o6.md) | Angles, speeds, accelerations, tactile data, Web console |
 | [L20Lite](l20lite.md) | Angles, speeds, accelerations, matrices and resultant/direction/proximity fields |
 | [L20](l20.md) | Angles, speeds, tactile data, fault clearing |
 | [O20](o20.md) | Angles, speeds, configuration readback, tactile data, fault clearing |
 | [L30](l30.md) | Angles, speeds, tactile data, enable/disable, calibration |
-| [O30](o30.md) | Angles, speeds, accelerations, torque limits, motion times, descriptor tactile data |
+| [O30](o30.md) | Angles, speeds, current limits, stall detection time, descriptor tactile data |
 
 [Model differences](models.md) explains configuration readback, units and sensor differences.
 

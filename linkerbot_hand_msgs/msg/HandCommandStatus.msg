@@ -9,6 +9,7 @@ uint8 ack_support
 uint32 sent_frames
 string error_code
 string error_message
+# Empty by default. Enable driver publish_command_history for diagnostic history.
 HandCommandTransition[] transitions
 
 uint8 STAGE_ACCEPTED=1

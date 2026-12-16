@@ -1,5 +1,13 @@
 # 自动发现并复用启动配置
 
+未显式指定 `backends` 时，`channels:=can0` 只枚举 SocketCAN，不加载 MiniCANFD 厂商库。
+未限定范围的扫描会继续连接其他后端上身份已验证的手；已有身份完整的手时，无关的可选
+MiniCANFD 缺库信息只进入 DEBUG。没有完整身份候选时（含只有部分身份响应），显示一条
+MiniCANFD 已跳过的简短提示。明确选择 MiniCANFD、配置其库路径或部署文件包含
+MiniCANFD 绑定时，正常日志保留简短原因和排查建议，完整诊断进入 DEBUG。
+单手和多手启动均可加 `log_level:=debug` 查看。`LINKERBOT_CANFD_LIB` 不是启动 ROS
+的必填环境变量。
+
 启动支持手工 launch、ROS 参数 YAML 和自动发现。发现模式通过 Hand SDK 读取身份、关闭探测
 连接，再用候选工厂构造节点。它不修改宿主 CAN 设置，不额外发送运动、使能、清错或
 标定命令。使用范围为一条物理 CAN/CAN FD 通道一只手。
@@ -31,12 +39,12 @@ ros2 launch linkerbot_hand_ros hand.launch.py discover:=true channels:=can0
 单手运行参数（如 `angles_hz:=50`）和 `namespace` 仍可使用。
 单手遵循 ROS namespace 规则：相对路径接在外层 `PushRosNamespace` 下，绝对路径保持固定。
 
-多手至少需要一只已验证设备。摘要显示接口、型号、物理侧别、后端，再给出 namespace。
+多手至少需要一只已验证设备。摘要显示接口、型号、物理侧别、后端和协议，再给出 namespace。
 以下仅为格式示例：
 
 ```text
-can0: L6, left, socketcan [verified]
-can1: O6, right, socketcan [verified]
+can0: L6, left, socketcan, can [verified]
+can1: O6, right, socketcan, can_fd [verified]
 binding namespace=/l6l -> can0 (L6)
 binding namespace=/o6r -> can1 (O6)
 configuration saved: /实际执行目录/hands.yaml

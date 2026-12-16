@@ -14,12 +14,11 @@ from linkerbot_hand import (
     UnsupportedFirmwareError,
 )
 from linkerbot_hand.runtime.command_scheduler import CommandIngress
-from linkerbot_hand_ros.client import HandCommandClient
-from linkerbot_hand_ros.qos import STATE_QOS
+from linkerbot_hand_ros.qos import STATUS_QOS
 from rclpy.lifecycle import TransitionCallbackReturn
 from rclpy.parameter import Parameter
 
-from linkerbot_hand_msgs.msg import HandTelemetry, SampleMetadata
+from linkerbot_hand_msgs.msg import HandCommandStatusBatch
 from linkerbot_hand_msgs.srv import GetRawValues, SetRawValues
 
 GAINS = ("position_kp", "position_kd", "torque_kd")
@@ -58,13 +57,10 @@ def test_gain_entities_follow_capability_and_lifecycle(rig, model, side):
             )
         assert (
             TelemetrySemantic(name) in node._interfaces.snapshot._telemetry_publishers
-        ) == (model == "L6")
+        ) is False
     assert node.trigger_activate() == TransitionCallbackReturn.SUCCESS
     topics = {sub.topic_name for sub in node._interfaces.commands._subscriptions}
-    assert all(
-        (f"/linkerbot_hand/command/{name}" in topics) == (model == "L6")
-        for name in GAINS
-    )
+    assert all(f"/linkerbot_hand/command/{name}" not in topics for name in GAINS)
     assert node.trigger_deactivate() == TransitionCallbackReturn.SUCCESS
     assert node._interfaces.commands._subscriptions == []
     if model == "L6":
@@ -180,63 +176,63 @@ def test_gain_getters_preserve_sdk_failures(rig, monkeypatch, name, error):
         GetRawValues.Response(),
     )
     assert not response.success and response.error_code == error.code.value
-    assert not response.state.meta.valid
+    assert list(response.raw) == []
 
 
 @pytest.mark.parametrize("sdk_rig", ["L6"], indirect=True)
 @pytest.mark.parametrize("name", GAINS)
-def test_gain_client_service_query_and_state_over_dds(sdk_rig, name):
+def test_gain_services_and_command_status_over_dds(sdk_rig, name):
     rig = sdk_rig
-    client = HandCommandClient(rig.consumer)
     setter = rig.consumer.create_client(SetRawValues, f"/linkerbot_hand/set_{name}")
-    states = []
+    statuses = []
     subscription = rig.consumer.create_subscription(
-        HandTelemetry, f"/linkerbot_hand/state/{name}", states.append, STATE_QOS
+        HandCommandStatusBatch,
+        "/linkerbot_hand/command/status",
+        lambda batch: statuses.extend(batch.statuses),
+        STATUS_QOS,
     )
     try:
         rig.spin_until(
             lambda: (
-                client.is_ready(name)
-                and setter.service_is_ready()
-                and rig.consumer.count_publishers(subscription.topic_name)
+                setter.service_is_ready()
+                and rig.driver._interfaces.commands._status_publisher.get_subscription_count()
+                > 0
             )
         )
-        publication = getattr(client, f"set_{name}")([1, 2, 3, 4, 5, 6])
-        completed = client.wait_for_terminal_status_async(
-            publication.user_sequence, 4.0
+        written = setter.call_async(
+            SetRawValues.Request(user_sequence=77, raw=[1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
         )
-        rig.spin_until(completed.done)
-        status = completed.result()
-        assert status is not None and status.stage == status.STAGE_ACKNOWLEDGED
-        assert status.family == "control_gain"
-        assert rig.peer.sent[-1] == ("write", CommandSemantic(name), (1, 2, 3, 4, 5, 6))
+        rig.spin_until(written.done)
+        admission = written.result()
+        assert admission.accepted and admission.command_id > 0
         rig.spin_until(
             lambda: any(
-                s.meta.valid and list(s.raw) == [1, 2, 3, 4, 5, 6] for s in states
+                s.command_id == admission.command_id and s.stage == s.STAGE_ACKNOWLEDGED
+                for s in statuses
             )
         )
-        state = next(s for s in states if s.meta.valid)
-        assert state.meta.origin == SampleMetadata.ORIGIN_DEVICE_CONFIG_RESPONSE
-        assert not state.device_measured and state.device_queried
-        assert state.raw_scale_note
-        written = setter.call_async(SetRawValues.Request(raw=[7.0] * 6))
-        rig.spin_until(written.done)
-        assert written.result().accepted and written.result().command_id > 0
-        rig.spin_until(
-            lambda: any(s.meta.valid and list(s.raw) == [7.0] * 6 for s in states)
+        status = next(
+            s
+            for s in statuses
+            if s.command_id == admission.command_id and s.stage == s.STAGE_ACKNOWLEDGED
         )
+        assert status.client_id == 0 and status.user_sequence == 77
+        assert status.family == "control_gain"
+        assert rig.peer.sent[-1] == ("write", CommandSemantic(name), (1, 2, 3, 4, 5, 6))
+        device = rig.driver._require_device()
+        cached = getattr(device.get_snapshot(), name)
+        assert cached.raw == (1, 2, 3, 4, 5, 6)
         rig.peer.value = 13
         response = rig.call(TelemetrySemantic(name))
-        assert response.success
-        assert list(response.state.raw) == [13.0] * 6
-        assert response.state.meta.sequence > state.meta.sequence
-        assert response.state.raw_unit == state.raw_unit
-        assert response.state.raw_scale_note == state.raw_scale_note
-        assert all(
-            channel.requested_hz == 0
-            for channel in rig.driver._require_device().get_health().channels
+        assert response.success and list(response.raw) == [13.0] * 6
+        refreshed = getattr(device.get_snapshot(), name)
+        assert refreshed.meta.sequence > cached.meta.sequence
+        assert list(response.raw) == list(refreshed.raw)
+        assert (
+            TelemetrySemantic(name)
+            not in rig.driver._interfaces.snapshot._telemetry_publishers
         )
+        assert all(c.requested_hz == 0 for c in device.get_health().channels)
     finally:
-        client.destroy()
         rig.consumer.destroy_client(setter)
         rig.consumer.destroy_subscription(subscription)

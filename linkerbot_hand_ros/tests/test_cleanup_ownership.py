@@ -1,3 +1,6 @@
+from linkerbot_hand.api._readings import SampleMeta
+from linkerbot_hand.api._readings import _RawVectorSample as AngleSample
+
 """Failed shutdown retains the resources that ROS workers still use."""
 
 import threading
@@ -7,7 +10,7 @@ from dataclasses import replace
 import pytest
 import rclpy
 from fakes_v1 import DeviceBuilder
-from linkerbot_hand import AngleSample, DataOrigin, LifecycleError, SampleMeta
+from linkerbot_hand import DataOrigin, LifecycleError
 from linkerbot_hand_ros.driver_interfaces import DriverInterfaces
 from linkerbot_hand_ros.node import LinkerbotHandNode
 from rclpy.lifecycle import TransitionCallbackReturn
@@ -63,18 +66,14 @@ def test_destroy_keeps_worker_dependencies_until_worker_exits(rig, monkeypatch, 
         runtime.snapshot,
         angles=AngleSample(
             raw=(0,) * 6,
-            percent=(0.0,) * 6,
-            physical_rad=(None,) * 6,
             meta=SampleMeta(
                 sequence=1,
-                collected_at=time.time(),
-                age_s=0,
-                valid=True,
-                stale=False,
+                collected_at_ns=round(time.time() * 1000000000),
                 connection_generation=1,
                 origin=DataOrigin.DEVICE_RESPONSE,
                 within_declared_range=True,
             ),
+            sample_name="AngleSample",
         ),
     )
     try:
@@ -184,7 +183,7 @@ def test_failed_configure_keeps_owner_and_retries_cleanup_before_replacement(
     fail_configuration = True
     captured = []
     original_create = DriverInterfaces._create
-    original_publish = DriverInterfaces.publish_capabilities
+    original_publish = DriverInterfaces.publish_description
     original_destroy = DriverInterfaces.destroy
 
     def create(self):
@@ -205,7 +204,7 @@ def test_failed_configure_keeps_owner_and_retries_cleanup_before_replacement(
         original_destroy(self)
 
     monkeypatch.setattr(DriverInterfaces, "_create", create)
-    monkeypatch.setattr(DriverInterfaces, "publish_capabilities", publish)
+    monkeypatch.setattr(DriverInterfaces, "publish_description", publish)
     monkeypatch.setattr(DriverInterfaces, "destroy", destroy)
     try:
         assert node.trigger_configure() == TransitionCallbackReturn.FAILURE
@@ -237,7 +236,7 @@ def test_failed_device_close_keeps_configure_owner_until_retry(rig, monkeypatch)
     original_factory = node._device_factory
     close_allowed = False
     fail_configuration = True
-    original_publish = DriverInterfaces.publish_capabilities
+    original_publish = DriverInterfaces.publish_description
 
     def factory(configuration):
         device = original_factory(configuration)
@@ -257,7 +256,7 @@ def test_failed_device_close_keeps_configure_owner_until_retry(rig, monkeypatch)
         original_publish(self, capabilities)
 
     monkeypatch.setattr(node, "_device_factory", factory)
-    monkeypatch.setattr(DriverInterfaces, "publish_capabilities", publish)
+    monkeypatch.setattr(DriverInterfaces, "publish_description", publish)
     try:
         assert node.trigger_configure() == TransitionCallbackReturn.FAILURE
         device, configuration = node._device, node._configuration

@@ -47,11 +47,11 @@ ros2 run linkerbot_hand_ros frequency_benchmark \
   --duration 180 --repetitions 3
 ```
 
-30 Hz 指每秒 30 个完整多指样本，不是手指、字段或 CAN 分片数。工具按 `payload_projection` 选择矩阵或 descriptor；缺少身份、字段不全的样本不算有效完整采样。明确缺失的传感器允许保留身份与空数据。
+30 Hz 指每秒 30 个完整多指样本，不是手指、字段或 CAN 分片数。工具订阅已识别的 `force_*`，每个共享物理查询只计一次，并显式开启 `diagnostics_verbose` 获取测频所需完整计数；缺少身份、字段不全的样本不算有效完整采样。明确缺失的传感器允许保留身份与空数据。
 
 L20Lite 的 `force_hz` 同时请求 fn 与 fns 两个独立事务，但触觉通过率统计点阵。仅测试点阵时，手动配置 `force_fn_hz` 并使用 `--no-configure-driver`。O30 的 FnS 合力另计为 `resultant_cache/resultant_ros`；没有 FnS 的 descriptor 仍可测试触觉频率，不会生成合力样本。
 
-预热应覆盖首次完整触觉读取；能力查询与缓存后的采集成本不同。单位、真实受压响应和机械到位不由频率工具证明。事务成本超出设备或总线能力时，参数校验可能拒绝，运行时也可能超时；提高 ROS 发布频率不能弥补。
+预热应覆盖首次完整触觉读取；设备信息与缓存后的采集成本不同。单位、真实受压响应和机械到位不由频率工具证明。事务成本超出设备或总线能力时，参数校验可能拒绝，运行时也可能超时；提高 ROS 发布频率不能弥补。
 
 ## 可选目标与扰动
 
@@ -74,7 +74,7 @@ ros2 run linkerbot_hand_ros frequency_benchmark \
 - 完整查询 `completed_reads`、命令反馈、策略有效反馈、SDK 缓存序号更新及有效 ROS 接收频率。
 - FAILED、SUPERSEDED、连接代次、pending、timeout、drop、route miss 和 bus error 增量。
 
-命令按 `(client_id, user_sequence, stage)` 去重；即使最终状态是 ACK，也从 `transitions[]` 确认实际 DISPATCHED。状态按 generation 与 sequence 区分新样本，查询、反馈和上报不能互相替代；`origin` 表明当前来源。
+命令按 `(client_id, user_sequence, stage)` 去重；即使最终状态是 ACK，也从 `transitions[]` 确认实际 DISPATCHED。SDK 采样按诊断中的真实序号和连接代次计数；ROS 接收单独计量，不从公开状态消息推造 SDK 序号。工具会启用 `publish_command_history`；测试结束后可将其设回 false 恢复摘要发布。SDK 诊断分别统计查询完成与命令反馈，默认样本不再附带 `origin`。
 
 默认 `minimum_ratio=0.9`。每轮要求各命令阶段及角度有效反馈/缓存/ROS 频率达到目标的 90%；query_only 还须查询完成率达标，command_feedback_only 还须命令反馈率达标，adaptive 可组合两者。触觉的完整读取/缓存/ROS 频率也须分别达标。
 
@@ -94,3 +94,26 @@ ros2 run linkerbot_hand_ros frequency_benchmark \
 记录驱动日志、`/diagnostics`、CPU/RSS、线程/FD 和 `ip -details -statistics link show canX`。与 raw SocketCAN 或 Python SDK 比较时，使用相同请求、回复校验、目标更新与时长。
 
 [返回总览](getting_started.md) · [English](../frequency_benchmark.md)
+
+总线错误计数使用 Transport 缓存的内核接口累计值。结果中的 `bus_error_delta` 为 `null`
+表示不可用或计数重置，本项未验证；缺少计数本身不判定频率失败，也不视作零错误。
+已知计数增加或测试期间计数回退均会报告失败原因。
+
+
+## 精简状态消息后的计量
+
+SDK 缓存更新频率取详细诊断中的真实 `channel_<name>_sequence` 增量；
+主动查询完成、命令回传和 ROS 接收分别统计，不再从 ROS 回调自行生成 SDK 序号。
+FnS 通过 `force_fns_query_channel` 找到实际事务通道，共用 force 查询时不会重复相加。
+缺少真实计数时显示 N/A；连接变化、计数重置（包括中途重置后恢复）使本轮无效。
+
+SDK 频率按测量阶段诊断的实际时间间隔计算，结束后的排空诊断不会抬高频率。
+ROS 接收频率按整个测量时长统计有效消息，截止时间之后的消息不计入；
+短时突发不能掩盖长时间断流。公共消息 header 仅用于判断采集时间与新鲜度，
+不代表 SDK 样本序号或连接代次。
+
+每轮在配置生效后等待一条新的 health 诊断作为计数基线。诊断必须覆盖测量窗口：起止偏差允许约 1.5 个诊断周期，窗口内间隔不得超过约 2 个周期；超出时 SDK 速率标为 N/A，并将该轮判为无效。排空阶段的计数不能补算为测量阶段的吞吐。完整触觉优先以全设备实际支持的 Fn/XYZ 等点阵字段计数，只有合力的传感器仍可使用共享 force 事务；独立 FnS 按自己的查询通道判断新鲜度。
+
+每轮必须完成设定的完整时长。ROS 上下文提前停止、任意诊断显示断连或重连、连接代次变化，都会使本轮无效并中止剩余候选，即使启用了 `--continue-after-failure`。连接检查覆盖新基线、测量和排空阶段；提前结束不会按缩短后的窗口判定通过。
+
+每轮评估后释放该轮原始状态、命令和诊断事件，评估异常时也会清理。只保留最新一条诊断供下一轮建立新基线；汇总结果不持有前轮的事件历史。
