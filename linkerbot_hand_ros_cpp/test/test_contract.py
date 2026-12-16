@@ -12,8 +12,10 @@ from pathlib import Path
 import pytest
 import rclpy
 from ament_index_python.packages import get_package_prefix
-from lifecycle_msgs.srv import GetState
-from rcl_interfaces.srv import ListParameters
+from lifecycle_msgs.msg import Transition
+from lifecycle_msgs.srv import ChangeState, GetState
+from rcl_interfaces.srv import ListParameters, SetParametersAtomically
+from rclpy.parameter import Parameter
 
 ROOT = Path(__file__).resolve().parents[2]
 PYTHON = Path(
@@ -148,44 +150,124 @@ def public_node(tmp_path):
                     process.wait(timeout=5)
 
 
-def test_all_public_services_topics_and_parameters_exist_without_device(public_node):
-    node, prefix = public_node
-    expected_topics, expected_services = python_ros_contract()
-    # This publisher is opt-in and is exercised after configure in test_launch.
-    expected_topics.pop("/joint_states")
-    deadline = time.monotonic() + 5
-    observed_topics, observed_services = {}, {}
-    while time.monotonic() < deadline:
-        observed_services = dict(node.get_service_names_and_types())
-        observed_topics = dict(node.get_topic_names_and_types())
-        if all(
-            prefix + name in observed_services for name in expected_services
-        ) and all(
-            (prefix + name if name.startswith("/") and name != "/diagnostics" else name)
-            in observed_topics
-            for name in expected_topics
-        ):
-            break
+def _call(node, client, request):
+    assert client.wait_for_service(timeout_sec=5)
+    future = client.call_async(request)
+    rclpy.spin_until_future_complete(node, future, timeout_sec=5)
+    assert future.done()
+    return future.result()
+
+
+def _assert_graph(node, prefix, publishers, services):
+    # DDS graph discovery and deletion are asynchronous. Match the full set
+    # owned by this node, ignoring ROS-internal services and the C++ support map.
+    namespace, name = prefix.rsplit("/", 1)
+    deadline = time.monotonic() + 3
+    # A service may be discovered before its owning node is present in DDS.
+    while (name, namespace) not in node.get_node_names_and_namespaces():
+        assert time.monotonic() < deadline, f"node was not discovered: {prefix}"
         rclpy.spin_once(node, timeout_sec=0.05)
-    for name, service_type in expected_services.items():
-        assert observed_services.get(prefix + name) == [
-            "linkerbot_hand_msgs/srv/" + service_type
-        ]
-    assert prefix + "/joint_states" not in observed_topics
-    for retired in (
-        "/capabilities",
-        "/state/fault_statuses",
-        "/state/force",
-        "/state/tactile",
-        "/state/tactile_sensors",
-        "/state/normal_force_resultant",
-        "/command/motion_times",
-        "/command/accelerations",
-    ):
-        assert prefix + retired not in observed_topics
-    for name, topic_type in expected_topics.items():
-        actual = name if name == "/diagnostics" else prefix + name
-        assert observed_topics.get(actual) == [topic_type]
+    while True:
+        actual_publishers = {
+            topic.removeprefix(prefix): types
+            for topic, types in node.get_publisher_names_and_types_by_node(
+                name, namespace
+            )
+            if (topic.startswith(prefix + "/") or topic == "/diagnostics")
+            and topic
+            not in {prefix + "/interface_support", prefix + "/transition_event"}
+        }
+        actual_services = {
+            service.removeprefix(prefix): types
+            for service, types in node.get_service_names_and_types_by_node(
+                name, namespace
+            )
+            if any(t.startswith("linkerbot_hand_msgs/") for t in types)
+        }
+        commands = {
+            topic
+            for topic, _ in node.get_subscriber_names_and_types_by_node(name, namespace)
+            if topic.startswith(prefix + "/command/")
+        }
+        if (actual_publishers, actual_services, commands) == (
+            publishers,
+            services,
+            set(),
+        ):
+            return
+        if time.monotonic() >= deadline:
+            assert actual_publishers == publishers
+            assert actual_services == services
+            assert not commands
+        rclpy.spin_once(node, timeout_sec=0.05)
+
+
+def _six_axis_hop_gaps(model):
+    # f4802e2 exposes only a subset of the HOP objects. Check the exact
+    # difference so adding support requires updating the documented limits.
+    publishers = {"/state/voltages", "/state/measured_speeds", "/state/torques"}
+    services = {"/get_motion_times", "/set_motion_times", "/get_torques_limits"}
+    if model == "l6":
+        publishers.add("/state/stall_protection")
+        services.update(
+            {
+                "/get_configured_accelerations",
+                "/set_accelerations",
+                "/get_position_kp",
+                "/get_position_kd",
+                "/set_position_kp",
+                "/set_position_kd",
+                "/get_stall_protection",
+                "/set_stall_detection_times",
+                "/set_stall_hold_currents",
+                "/set_stall_thresholds",
+            }
+        )
+    return publishers, services
+
+
+def test_python_graph_by_model_and_lifecycle_without_device(public_node):
+    node, prefix = public_node
+    topics, services = python_ros_contract()
+    initial = {"/can_configuration": ["linkerbot_hand_msgs/srv/ConfigureCAN"]}
+    _assert_graph(node, prefix, {}, initial)
+    change = node.create_client(ChangeState, prefix + "/change_state")
+    parameters = node.create_client(
+        SetParametersAtomically, prefix + "/set_parameters_atomically"
+    )
+    # Recreate with tests/cpp/capture_python_graph.py in the Python ROS environment.
+    profiles = json.loads(Path(__file__).with_name("python_graph.json").read_text())
+    for profile, graph in profiles.items():
+        values = {"protocol": "", "hop_transport": ""} | graph["parameters"]
+        request = SetParametersAtomically.Request(
+            parameters=[
+                Parameter(k, value=v).to_parameter_msg() for k, v in values.items()
+            ]
+        )
+        result = _call(node, parameters, request).result
+        assert result.successful, (profile, result.reason)
+        configure = ChangeState.Request(
+            transition=Transition(id=Transition.TRANSITION_CONFIGURE)
+        )
+        assert _call(node, change, configure).success, profile
+        pubs = set(graph["publishers"])
+        operations = set(graph["services"])
+        if values["protocol"] == "hop":
+            missing_pubs, missing_services = _six_axis_hop_gaps(values["model"])
+            assert missing_pubs <= pubs and missing_services <= operations
+            pubs -= missing_pubs
+            operations -= missing_services
+        _assert_graph(
+            node,
+            prefix,
+            {key: [topics[key]] for key in pubs},
+            {key: ["linkerbot_hand_msgs/srv/" + services[key]] for key in operations},
+        )
+        cleanup = ChangeState.Request(
+            transition=Transition(id=Transition.TRANSITION_CLEANUP)
+        )
+        assert _call(node, change, cleanup).success, profile
+        _assert_graph(node, prefix, {}, initial)
     service = node.create_client(ListParameters, f"{prefix}/list_parameters")
     assert service.wait_for_service(timeout_sec=5)
     future = service.call_async(ListParameters.Request())

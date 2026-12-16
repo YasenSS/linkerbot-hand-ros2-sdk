@@ -1,12 +1,28 @@
 """Prepare multi-device configurations without opening any device."""
 
 import json
+import math
 import re
 from importlib.resources import files
 from pathlib import Path
 
 import yaml
 from launch_ros.actions import Node
+
+IDENTITY_PARAMETERS = frozenset(
+    {
+        "model",
+        "side",
+        "transport_json",
+        "channel",
+        "address",
+        "host_address",
+        "protocol",
+        "hop_transport",
+        "hop_request_id",
+        "hop_brs",
+    }
+)
 
 
 class StrictLoader(yaml.SafeLoader):
@@ -26,16 +42,18 @@ def _mapping(loader, node):
 StrictLoader.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _mapping)
 
 
-def normalize_namespace(value):
+def normalize_namespace(value, *, allow_root=False):
     if not isinstance(value, str):
         raise TypeError("namespace must be a string")
-    name = "/".join(part for part in value.split("/") if part)
+    if allow_root and value.strip() == "/":
+        return "/"
+    name = "/".join(part for part in value.strip().split("/") if part)
     if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*(/[A-Za-z_][A-Za-z_0-9]*)*", name):
         raise ValueError(f"invalid namespace: {value!r}")
     return "/" + name
 
 
-def _parameters(value, *, discovered=False):
+def _parameters(value, *, discovered=False, model=None):
     if not isinstance(value, dict):
         raise TypeError("hand parameters must be a mapping")
     public = json.loads(
@@ -47,50 +65,67 @@ def _parameters(value, *, discovered=False):
         raise ValueError(
             f"unsupported_operation: unknown hand parameters {sorted(unknown)}"
         )
-    if discovered and value.keys() & {
-        "model",
-        "side",
-        "transport_json",
-        "channel",
-        "address",
-        "host_address",
-        "discover",
-        "channels",
-        "discovery_config",
-    }:
-        raise ValueError("discovered hand parameters must not override its endpoint")
-    if value.get("angle_feedback", "query_only") != "query_only":
-        raise ValueError(
-            "unsupported_operation: C++ SDK has no angle_feedback policy control"
-        )
-    for name, default in (
-        ("mailbox_capacity", 256),
-        ("route_queue_capacity", 256),
-        ("recovery_timeout_s", 2.0),
-        ("protocol", ""),
-        ("hop_transport", ""),
-        ("hop_request_id", -1),
-        ("hop_brs", False),
-        ("o30_tactile_batch_reads", True),
+    if discovered and value.keys() & (
+        IDENTITY_PARAMETERS | {"discover", "channels", "discovery_config"}
     ):
-        if name in value and value[name] != default:
-            raise ValueError(
-                f"unsupported_operation: no independent SDK field for {name}"
-            )
+        raise ValueError("discovered hand parameters must not override its endpoint")
+    value = dict(value)
+    for name in value.keys() & public.keys():
+        expected = public[name]["type"]
+        if expected == "float" and type(value[name]) is int:
+            value[name] = float(value[name])
+        if type(value[name]).__name__ != expected:
+            raise ValueError(f"{name} must be {expected}")
+    feedback = value.get("angle_feedback", "adaptive")
+    if feedback.strip().lower() not in {
+        "query_only",
+        "adaptive",
+        "command_feedback_only",
+    }:
+        raise ValueError("unknown angle_feedback policy")
+    for name in (
+        "mailbox_capacity",
+        "route_queue_capacity",
+        "discrete_queue_capacity",
+        "recovery_max_attempts",
+    ):
+        if name in value and value[name] <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    for name in (
+        "identity_timeout_s",
+        "transaction_timeout_s",
+        "shutdown_timeout_s",
+        "recovery_timeout_s",
+        "recovery_retry_delay_s",
+    ):
+        if name in value:
+            number = value[name]
+            if (
+                not math.isfinite(number)
+                or number < 0
+                or (number == 0 and name != "transaction_timeout_s")
+            ):
+                raise ValueError(f"invalid {name}")
+    if str(model or value.get("model", "o30")).lower() == "o30" and not value.get(
+        "o30_tactile_batch_reads", True
+    ):
+        raise ValueError(
+            "unsupported_operation: no SDK option for o30_tactile_batch_reads"
+        )
     for field in ("xyz", "xs", "ys", "zs", "t", "x", "y", "z"):
         name = f"force_{field}_hz"
         if value.get(name, 0) != 0:
             raise ValueError(f"unsupported_operation: no SDK query for {name}")
-    if str(value.get("model", "")).lower() == "o20":
+    if str(model or value.get("model", "")).lower() == "o20":
         raise ValueError(
             "unsupported_operation: model o20 has no C++ HandDevice backend"
         )
-    return dict(value)
+    return value
 
 
 def physical_channel(parameters):
     transport = parameters.get("transport_json", "")
-    if not transport:
+    if not transport or transport == '{"backend":"socketcan","channel":"can0"}':
         return ("socketcan", parameters.get("channel", "can0"))
     value = json.loads(transport, object_pairs_hook=_unique_json)
     if not isinstance(value, dict):
@@ -141,13 +176,15 @@ def load_configuration(path):
             raise ValueError("deployment hands must be a nonempty list")
         namespaces, endpoints = set(), set()
         for hand in hands:
-            if not isinstance(hand, dict) or set(hand) != {
-                "namespace",
-                "match",
-                "parameters",
-            }:
-                raise ValueError("hand requires namespace, match, parameters")
-            name = normalize_namespace(hand["namespace"])
+            if (
+                not isinstance(hand, dict)
+                or not {"namespace", "match"} <= hand.keys()
+                or hand.keys() - {"namespace", "match", "parameters"}
+            ):
+                raise ValueError(
+                    "hand requires namespace, match and optional parameters"
+                )
+            name = normalize_namespace(hand["namespace"], allow_root=len(hands) == 1)
             match = hand["match"]
             if (
                 not isinstance(match, dict)
@@ -191,7 +228,9 @@ def load_configuration(path):
             namespaces.add(name)
             endpoints.add(endpoint)
             hand["namespace"] = name
-            hand["parameters"] = _parameters(hand["parameters"], discovered=True)
+            hand["parameters"] = _parameters(
+                hand.get("parameters", {}), discovered=True, model=match["model"]
+            )
     return value
 
 
@@ -245,6 +284,12 @@ def build_multi(context, default_config):
         raise ValueError("discover must be true or false")
     path = get("config")
     parameters = []
+    if discover == "true" and path:
+        raise ValueError("config and discover:=true are mutually exclusive")
+    if discover == "false" and any(
+        get(k) for k in ("channels", "discovery_config", "output")
+    ):
+        raise ValueError("channels/discovery_config/output require discovery")
     if not path and discover == "false":
         path = default_config.perform(context)
     if path:
@@ -258,8 +303,6 @@ def build_multi(context, default_config):
                 }
             )
         else:
-            if discover == "true":
-                raise ValueError("manual config conflicts with discover:=true")
             values, devices = manual_configuration(content)
             parameters.extend(
                 [
@@ -279,12 +322,6 @@ def build_multi(context, default_config):
         options["discovery_config"] = str(Path(get("discovery_config")).resolve())
     if get("output"):
         options["output"] = str(Path(get("output")).resolve())
-    if (
-        discover == "false"
-        and not any("deployment_json" in p for p in parameters)
-        and set(options) - {"discover"}
-    ):
-        raise ValueError("channels/discovery_config/output require discovery")
     if get("autostart"):
         if get("autostart") not in ("true", "false"):
             raise ValueError("autostart must be true or false")

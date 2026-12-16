@@ -1,0 +1,40 @@
+--- a/unified/python_state.cpp
++++ b/unified/python_state.cpp
+@@ -84,4 +84,17 @@
+         if (config_.model == Model::kO30 && semantic != S::kForce && semantic != S::kForceFns) {
+             return o30::v25::domain(o30::v25::object(semantic));
++        }
++        // The L6 channel names are dotted. O6 and L20Lite use underscores.
++        if (config_.model == Model::kL6) {
++            switch (semantic) {
++            case S::kStallDetectionTimes:
++                return "stall.time";
++            case S::kStallThresholds:
++                return "stall.threshold";
++            case S::kStallHoldCurrents:
++                return "stall.torque";
++            default:
++                break;
++            }
+         }
+         if (config_.model == Model::kL20Lite && force_scalar(semantic)) {
+--- a/capabilities/l6_hop.cpp
++++ b/capabilities/l6_hop.cpp
+@@ -117,4 +117,6 @@
+                     throw ValidationError("O30 V25 requires an explicit side");
+                 }
++                result.operations.save_parameters = true;
++                result.operations.acknowledged_operations.push_back(DeviceOperation::kSaveParameters);
+                 const auto request_id = config.address.value_or(config.side == HandSide::kLeft ? 2U : 1U);
+                 if (request_id > 0x3FE) {
+--- a/unified/command_adapter.cpp
++++ b/unified/command_adapter.cpp
+@@ -479,3 +479,7 @@
+-    CommandOutcome operate_device(o30::O30 &, DeviceOperation, std::chrono::milliseconds) {
++    CommandOutcome operate_device(o30::O30 &device, DeviceOperation operation, std::chrono::milliseconds timeout) {
++        if (operation == DeviceOperation::kSaveParameters) {
++            device.config.save_to_flash(true, timeout);
++            return {1, true};
++        }
+         throw UnsupportedOperationError("device operation is not implemented for O30");
+     }

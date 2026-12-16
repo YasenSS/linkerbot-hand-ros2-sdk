@@ -1,11 +1,14 @@
 #include "linkerbot_hand_ros_cpp/driver_config.hpp"
 #include "linkerbot/can/pcan_transport.hpp"
 #include "linkerbot/can/vendor_canfd_transport.hpp"
+#include "linkerbot/hand/api/config.hpp"
 #include "linkerbot/hand/api/device.hpp"
 #include "linkerbot/hand/api/events.hpp"
 #include "linkerbot/hand/capabilities.hpp"
 #include "linkerbot/hand/discovery.hpp"
 #include "linkerbot/hand/errors.hpp"
+#include "linkerbot_hand_ros_cpp/can_settings.hpp"
+#include "linkerbot_hand_ros_cpp/conversions.hpp"
 #include <algorithm>
 #include <array>
 #include <cctype>
@@ -42,7 +45,7 @@ namespace linkerbot_hand_ros_cpp {
             hand::TelemetrySemantic semantic{};
             double initial{};
         };
-        const std::array<Rate, 14> kRates = {{
+        const std::array<Rate, 7> kRates = {{
             {"angles_hz", hand::TelemetrySemantic::kAngles, 100.0},
             {"speeds_hz", hand::TelemetrySemantic::kMeasuredSpeeds, 0.0},
             {"current_hz", hand::TelemetrySemantic::kCurrents, 0.0},
@@ -50,27 +53,31 @@ namespace linkerbot_hand_ros_cpp {
             {"faults_hz", hand::TelemetrySemantic::kFaults, 0.0},
             {"voltage_hz", hand::TelemetrySemantic::kVoltages, 0.0},
             {"torques_hz", hand::TelemetrySemantic::kTorques, 0.0},
-            {"force_hz", hand::TelemetrySemantic::kForce, 0.0},
-            {"force_fns_hz", hand::TelemetrySemantic::kForceFns, 0.0},
-            {"force_ft_hz", hand::TelemetrySemantic::kForceFt, 0.0},
-            {"force_fts_hz", hand::TelemetrySemantic::kForceFts, 0.0},
-            {"force_fd_hz", hand::TelemetrySemantic::kForceFd, 0.0},
-            {"force_fds_hz", hand::TelemetrySemantic::kForceFds, 0.0},
-            {"force_px_hz", hand::TelemetrySemantic::kForcePx, 0.0},
         }};
-        double positive(double value, const std::string &name, double maximum = 1000.0) {
-            if (!std::isfinite(value) || value < 0.001 || value > maximum) {
-                throw hand::ValidationError(name + " must be finite and in 0.001.." + std::to_string(maximum));
+        constexpr auto kDefaultTransport = R"({"backend":"socketcan","channel":"can0"})";
+        std::string trim(const std::string &value) {
+            const auto first = value.find_first_not_of(" \t\r\n");
+            return first == std::string::npos ? "" : value.substr(first, value.find_last_not_of(" \t\r\n") - first + 1);
+        }
+        std::chrono::milliseconds interval(double hz) {
+            return std::chrono::milliseconds(static_cast<int64_t>(std::ceil(1000.0 / hz)));
+        }
+        // Leave room for adding validated durations to a steady-clock deadline.
+        constexpr double kMaxTimeoutSeconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::duration::max() / 2).count();
+        double positive_seconds(double value, const std::string &name) {
+            if (!std::isfinite(value) || value <= 0.0 || value > kMaxTimeoutSeconds) {
+                throw hand::ValidationError(name + " must be positive and fit a steady-clock duration");
             }
             return value;
         }
         std::chrono::milliseconds duration(double value, const std::string &name) {
-            return std::chrono::milliseconds(static_cast<int64_t>(std::ceil(1000.0 * positive(value, name, 300.0))));
+            return std::chrono::milliseconds(static_cast<int64_t>(std::ceil(1000.0 * positive_seconds(value, name))));
         }
     } // namespace
 
     hand::Model parse_model(const std::string &input) {
-        std::string value = input;
+        std::string value = trim(input);
         std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) { return std::tolower(c); });
         if (value == "o20") {
             throw hand::UnsupportedOperationError("model o20: no C++ HandDevice backend is exposed by SDK 0.3");
@@ -131,11 +138,13 @@ namespace linkerbot_hand_ros_cpp {
         // Keep public parameters discoverable. The node callback applies supported
         // live updates and rejects static changes until cleanup.
         rcl_interfaces::msg::ParameterDescriptor descriptor;
-        descriptor.read_only = false;
         auto declare = [&](const std::string &name, const auto &value) {
             node.declare_parameter(name, value, descriptor);
         };
+        descriptor.read_only = true;
         declare("publish_joint_states", false);
+        descriptor.read_only = false;
+        declare("angle_echo_test", false);
         declare("publish_command_history", false);
         declare("diagnostics_verbose", false);
         declare("protocol", std::string());
@@ -146,17 +155,20 @@ namespace linkerbot_hand_ros_cpp {
         for (const auto *rate : kUnavailableRates) {
             declare(rate, 0.0);
         }
-        declare("transport_json", std::string());
-        declare("angle_feedback", std::string("query_only"));
+        declare("transport_json", std::string(kDefaultTransport));
+        declare("angle_feedback", std::string("adaptive"));
         declare("mailbox_capacity", int64_t(256));
         declare("route_queue_capacity", int64_t(256));
         declare("auto_reconnect", false);
         declare("reconnect_initial_delay_s", 0.1);
         declare("reconnect_max_delay_s", 2.0);
-        declare("recovery_max_attempts", int64_t(1));
-        declare("recovery_timeout_s", 2.0);
-        declare("recovery_retry_delay_s", 0.1);
-        declare("force_fn_hz", 0.0);
+        declare("recovery_max_attempts", int64_t(3));
+        declare("recovery_timeout_s", 5.0);
+        declare("recovery_retry_delay_s", 0.2);
+        declare("force_hz", 0.0);
+        for (const auto field : hand::kForceFields) {
+            declare("force_" + std::string(field) + "_hz", 0.0);
+        }
         declare("discovery_config", std::string());
         declare("model", std::string("l6"));
         declare("side", std::string("left"));
@@ -168,8 +180,8 @@ namespace linkerbot_hand_ros_cpp {
         declare("channels", std::vector<std::string>{});
         declare("discovery_timeout_s", 10.0);
         declare("command_timeout_s", 0.1);
-        declare("identity_timeout_s", 1.0);
-        declare("transaction_timeout_s", 0.1);
+        declare("identity_timeout_s", 0.2);
+        declare("transaction_timeout_s", 0.0);
         declare("shutdown_timeout_s", 2.0);
         declare("command_rate_hz", 250.0);
         declare("discrete_queue_capacity", int64_t(16));
@@ -185,6 +197,27 @@ namespace linkerbot_hand_ros_cpp {
         if (unknown != explicit_values.end()) {
             throw hand::UnsupportedOperationError("unknown hand parameter: " + unknown->first);
         }
+    }
+    hand::HandRuntimeConfig runtime_config(const hand::HandDeviceConfig &config, hand::Model model) {
+        hand::HandRuntimeConfig runtime;
+        runtime.angle_mapping_path = config.angle_mapping_path;
+        runtime.command_timeout = config.command_timeout;
+        runtime.identity_timeout = config.identity_timeout;
+        runtime.transaction_timeout = config.transaction_timeout;
+        runtime.shutdown_timeout = config.shutdown_timeout;
+        runtime.command_rate_hz = config.command_rate_hz;
+        runtime.discrete_queue_capacity = config.discrete_queue_capacity;
+        runtime.recovery_attempts = config.recovery_attempts;
+        runtime.recovery_backoff = config.recovery_backoff;
+        runtime.runtime_behavior = config.runtime_behavior;
+        runtime.o30_layout = model == hand::Model::kO30 ? hand::O30Layout::kPythonV25 : hand::O30Layout::kMountedV36;
+        runtime.empty_polling_plan_disables = config.empty_polling_plan_disables;
+        runtime.read_waiter_capacity = config.read_waiter_capacity;
+        runtime.response_timeout = config.response_timeout;
+        runtime.recovery_timeout = config.recovery_timeout;
+        runtime.recovery_quiet = config.recovery_quiet;
+        runtime.route_queue_capacity = config.route_queue_capacity;
+        return runtime;
     }
     namespace {
         struct ParameterReader {
@@ -215,9 +248,12 @@ namespace linkerbot_hand_ros_cpp {
             void read_endpoint() {
                 result.discover = parameter("discover").as_bool();
                 cfg.model = parse_model(text("model"));
-                const auto side = text("side");
+                const auto side = trim(text("side"));
                 if (side != "left" && side != "right" && !side.empty() && side != "not_applicable") {
                     throw hand::ValidationError("side must be left, right or not_applicable");
+                }
+                if (cfg.model == hand::Model::kL30 && !side.empty() && side != "not_applicable") {
+                    throw hand::ValidationError("L30 requires empty side or not_applicable");
                 }
                 cfg.side = hand::HandSide::kUnknown;
                 if (side == "left") {
@@ -246,33 +282,110 @@ namespace linkerbot_hand_ros_cpp {
                 }
             }
 
+            void read_protocol() {
+                cfg.runtime_behavior = hand::RuntimeBehavior::kPython;
+                cfg.empty_polling_plan_disables = true;
+                const auto protocol = text("protocol");
+                const auto wire = text("hop_transport");
+                const auto request_id = parameter("hop_request_id").as_int();
+                const auto brs = parameter("hop_brs").as_bool();
+                if (!protocol.empty() && protocol != "legacy" && protocol != "hop") {
+                    throw hand::ValidationError("protocol must be empty, legacy or hop");
+                }
+                if (!wire.empty() && wire != "can" && wire != "can_fd") {
+                    throw hand::ValidationError("hop_transport must be empty, can or can_fd");
+                }
+                if (request_id < -1 || request_id > 0x3FE) {
+                    throw hand::ValidationError("hop_request_id must be -1 or 0..0x3FE");
+                }
+                if (result.discover && (!protocol.empty() || !wire.empty() || request_id != -1 || brs)) {
+                    throw hand::ValidationError("discovery owns protocol and HOP addressing");
+                }
+                const bool o30 = cfg.model == hand::Model::kO30;
+                if (o30 && protocol == "legacy") {
+                    throw hand::ValidationError("O30 requires HOP");
+                }
+                if (!o30 && protocol != "hop") {
+                    if (!wire.empty() || request_id != -1 || brs) {
+                        throw hand::ValidationError("HOP parameters require protocol=hop");
+                    }
+                    return;
+                }
+                select_hop(wire, request_id, brs);
+            }
+
+            void select_hop(const std::string &wire, int64_t request_id, bool brs) {
+                if (brs || (wire == "can" && cfg.model != hand::Model::kO6)) {
+                    throw hand::UnsupportedOperationError(
+                        "this HOP model/transport or BRS mode has no C++ SDK backend");
+                }
+                if (request_id >= 0) {
+                    if (cfg.address && *cfg.address != static_cast<uint32_t>(request_id)) {
+                        throw hand::ValidationError("address disagrees with hop_request_id");
+                    }
+                    cfg.address = static_cast<uint32_t>(request_id);
+                }
+                if (cfg.model == hand::Model::kO30) {
+                    cfg.o30_layout = hand::O30Layout::kPythonV25;
+                    return;
+                }
+                // The SDK only exposes six-axis HOP through its native backend.
+                cfg.runtime_behavior = hand::RuntimeBehavior::kNative;
+                if (cfg.model == hand::Model::kL6) {
+                    cfg.l6_protocol = hand::L6Protocol::kHopV004;
+                } else if (cfg.model == hand::Model::kO6) {
+                    cfg.o6_protocol = wire == "can" ? hand::O6Protocol::kHopV004Can : hand::O6Protocol::kHopV004;
+                } else {
+                    throw hand::ValidationError("HOP requires L6, O6 or O30");
+                }
+            }
+
+            size_t capacity(const char *name) const {
+                const auto value = parameter(name).as_int();
+                if (value < 1 || static_cast<uint64_t>(value) > std::numeric_limits<size_t>::max()) {
+                    throw hand::ValidationError(std::string(name) + " must be a positive capacity");
+                }
+                return static_cast<size_t>(value);
+            }
+
             void read_scheduling() {
                 cfg.command_timeout = duration(number("command_timeout_s"), "command_timeout_s");
                 cfg.identity_timeout = duration(number("identity_timeout_s"), "identity_timeout_s");
-                if (number("transaction_timeout_s") == 0) {
-                    throw hand::UnsupportedOperationError(
-                        "transaction_timeout_s=0: C++ SDK has no protocol-default response-window selector");
-                }
-                cfg.transaction_timeout = duration(number("transaction_timeout_s"), "transaction_timeout_s");
-                cfg.shutdown_timeout = duration(number("shutdown_timeout_s"), "shutdown_timeout_s");
-                cfg.command_rate_hz = positive(number("command_rate_hz"), "command_rate_hz");
-                auto capacity = [&](const char *name) {
-                    const auto value = parameter(name).as_int();
-                    if (value < 1 || value > 65536) {
-                        throw hand::ValidationError(std::string(name) + " must be 1..65536");
+                const auto timeout = number("transaction_timeout_s");
+                if (timeout != 0.0) {
+                    cfg.transaction_timeout = duration(timeout, "transaction_timeout_s");
+                    if (cfg.runtime_behavior == hand::RuntimeBehavior::kPython) {
+                        cfg.response_timeout = cfg.transaction_timeout;
                     }
-                    return static_cast<size_t>(value);
-                };
+                }
+                cfg.shutdown_timeout = duration(number("shutdown_timeout_s"), "shutdown_timeout_s");
+                cfg.command_rate_hz = rate_hz("command_rate_hz", 1e9);
+                if (cfg.command_rate_hz == 0.0) {
+                    throw hand::ValidationError("command_rate_hz must be positive");
+                }
                 cfg.discrete_queue_capacity = capacity("discrete_queue_capacity");
+                cfg.read_waiter_capacity = capacity("mailbox_capacity");
+                const auto route_capacity = capacity("route_queue_capacity");
+                if (cfg.runtime_behavior == hand::RuntimeBehavior::kPython) {
+                    cfg.route_queue_capacity = route_capacity;
+                } else if (route_capacity != 256) {
+                    throw hand::UnsupportedOperationError("route_queue_capacity is fixed for the native HOP backend");
+                }
                 result.max_tracked_commands = capacity("max_tracked_commands");
-                result.publish_rate_hz = number("publish_rate_hz");
-                if (result.publish_rate_hz != 0) {
-                    positive(result.publish_rate_hz, "publish_rate_hz");
+                if (result.max_tracked_commands > 65536) {
+                    throw hand::ValidationError("max_tracked_commands must not exceed 65536");
                 }
-                result.diagnostic_rate_hz = number("diagnostic_rate_hz");
-                if (result.diagnostic_rate_hz != 0) {
-                    positive(result.diagnostic_rate_hz, "diagnostic_rate_hz", 100.0);
+                result.publish_rate_hz = rate_hz("publish_rate_hz", 1e9);
+                result.diagnostic_rate_hz = rate_hz("diagnostic_rate_hz", 1e9);
+            }
+
+            [[nodiscard]] double rate_hz(const std::string &name, double maximum = 1000.0) const {
+                const auto value = parameter(name).as_double();
+                if (!std::isfinite(value) || value < 0.0 || value > maximum ||
+                    (value > 0.0 && 1.0 / value > kMaxTimeoutSeconds)) {
+                    throw hand::ValidationError(name + " must be zero or a representable positive rate");
                 }
+                return value;
             }
 
             void read_polling() {
@@ -281,78 +394,84 @@ namespace linkerbot_hand_ros_cpp {
                 if (unsupported != kUnavailableRates.end()) {
                     throw hand::UnsupportedOperationError(std::string(*unsupported) + ": unsupported by this C++ SDK");
                 }
-                const double fn = number("force_fn_hz");
-                const double force = number("force_hz");
-                if (!std::isfinite(fn) || fn < 0 || fn > 1000 || (fn > 0 && fn < 0.001)) {
-                    throw hand::ValidationError("force_fn_hz out of range");
+                result.force_hz = rate_hz("force_hz");
+                for (const auto field : hand::kForceFields) {
+                    result.explicit_force_rates.emplace(field, rate_hz("force_" + std::string(field) + "_hz"));
                 }
-                if (force > 0 && (fn > 0 || number("force_fns_hz") > 0)) {
+                if (result.force_hz > 0 &&
+                    (result.explicit_force_rates.at("fn") > 0 || result.explicit_force_rates.at("fns") > 0)) {
                     throw hand::ValidationError("force_hz conflicts with force_fn_hz/force_fns_hz");
                 }
-                for (const auto field : hand::kForceFields) {
-                    const auto key = "force_" + std::string(field) + "_hz";
-                    const auto requested = field == "fn" ? std::max(force, fn) : parameter(key).as_double();
-                    result.force_rates.emplace(field, requested);
-                }
+                const auto feedback = feedback_policy();
                 for (const auto &rate : kRates) {
-                    const auto hz = std::string(rate.name) == "force_hz" ? std::max(force, fn) : number(rate.name);
-                    if (!std::isfinite(hz) || hz < 0 || hz > 1000 || (hz > 0 && hz < 0.001)) {
-                        throw hand::ValidationError(std::string(rate.name) + " must be zero or in 0.001..1000");
+                    const auto hz = rate_hz(rate.name);
+                    if (rate.semantic == hand::TelemetrySemantic::kAngles) {
+                        result.angles_hz = hz;
                     }
                     if (hz > 0) {
                         hand::PollingChannel channel;
                         channel.semantic = rate.semantic;
-                        channel.interval = std::chrono::milliseconds(static_cast<int64_t>(std::ceil(1000.0 / hz)));
+                        channel.interval = interval(hz);
+                        if (rate.semantic == hand::TelemetrySemantic::kAngles) {
+                            channel.angle_feedback = feedback;
+                        }
                         result.polling.push_back(std::move(channel));
                     }
                 }
+            }
+
+            [[nodiscard]] hand::AngleFeedbackPolicy feedback_policy() const {
+                if (result.angle_feedback == "query_only") {
+                    return hand::AngleFeedbackPolicy::kQueryOnly;
+                }
+                if (result.angle_feedback == "command_feedback_only") {
+                    if (cfg.runtime_behavior == hand::RuntimeBehavior::kNative) {
+                        throw hand::UnsupportedOperationError("six-axis HOP only supports active angle queries");
+                    }
+                    return hand::AngleFeedbackPolicy::kCommandFeedbackOnly;
+                }
+                if (result.angle_feedback != "adaptive") {
+                    throw hand::ValidationError("unknown angle_feedback policy");
+                }
+                return cfg.runtime_behavior == hand::RuntimeBehavior::kPython ? hand::AngleFeedbackPolicy::kAdaptive
+                                                                              : hand::AngleFeedbackPolicy::kQueryOnly;
             }
 
             void read_policy() {
                 result.publish_joint_states = parameter("publish_joint_states").as_bool();
                 result.publish_command_history = parameter("publish_command_history").as_bool();
                 result.diagnostics_verbose = parameter("diagnostics_verbose").as_bool();
-                if (!text("protocol").empty() || !text("hop_transport").empty() ||
-                    parameter("hop_request_id").as_int() != -1 || parameter("hop_brs").as_bool()) {
-                    throw hand::UnsupportedOperationError("C++ SDK does not expose protocol or HOP overrides");
-                }
-                if (!parameter("o30_tactile_batch_reads").as_bool()) {
+                result.angle_echo_test = parameter("angle_echo_test").as_bool();
+                if (!parameter("o30_tactile_batch_reads").as_bool() &&
+                    (result.discover || cfg.model == hand::Model::kO30)) {
                     throw hand::UnsupportedOperationError("C++ SDK does not expose o30_tactile_batch_reads");
                 }
                 result.transport_json = text("transport_json");
-                result.angle_feedback = text("angle_feedback");
-                if (result.angle_feedback != "query_only") {
-                    if (result.angle_feedback != "adaptive" && result.angle_feedback != "command_feedback_only") {
-                        throw hand::ValidationError("unknown angle_feedback policy");
-                    }
-                    throw hand::UnsupportedOperationError(
-                        "angle_feedback=" + result.angle_feedback +
-                        ": C++ SDK exposes no feedback-policy control; use query_only");
+                if (result.transport_json == kDefaultTransport && (result.discover || cfg.interface_name != "can0")) {
+                    result.transport_json.clear();
                 }
-                for (const auto *name : {"mailbox_capacity", "route_queue_capacity"}) {
-                    if (parameter(name).as_int() != 256) {
-                        throw hand::UnsupportedOperationError(std::string(name) +
-                                                              ": C++ HandDeviceConfig has no corresponding field");
-                    }
+                if (result.discover && !result.transport_json.empty()) {
+                    throw hand::ValidationError("discovery conflicts with transport_json");
                 }
-                const auto attempts = parameter("recovery_max_attempts").as_int();
-                if (attempts < 1 || attempts > 100) {
-                    throw hand::ValidationError("recovery_max_attempts must be 1..100");
+                result.angle_feedback = trim(text("angle_feedback"));
+                std::transform(result.angle_feedback.begin(), result.angle_feedback.end(),
+                               result.angle_feedback.begin(), [](unsigned char c) { return std::tolower(c); });
+                const auto attempts = capacity("recovery_max_attempts");
+                if (attempts > std::numeric_limits<uint32_t>::max()) {
+                    throw hand::ValidationError("recovery_max_attempts exceeds uint32 range");
                 }
                 cfg.recovery_attempts = static_cast<uint32_t>(attempts);
+                cfg.recovery_timeout = duration(number("recovery_timeout_s"), "recovery_timeout_s");
                 cfg.recovery_backoff = duration(number("recovery_retry_delay_s"), "recovery_retry_delay_s");
-                if (number("recovery_timeout_s") != 2.0) {
-                    throw hand::UnsupportedOperationError("recovery_timeout_s: SDK recover() shares shutdown_timeout; "
-                                                          "independent recovery budget is unavailable");
-                }
+                cfg.recovery_quiet = cfg.recovery_backoff;
             }
 
             void read_reconnect() {
                 result.auto_reconnect = parameter("auto_reconnect").as_bool();
                 result.reconnect_initial_delay_s =
-                    positive(number("reconnect_initial_delay_s"), "reconnect_initial_delay_s", 300.0);
+                    positive_seconds(number("reconnect_initial_delay_s"), "reconnect_initial_delay_s");
                 result.reconnect_max_delay_s =
-                    positive(number("reconnect_max_delay_s"), "reconnect_max_delay_s", 300.0);
+                    positive_seconds(number("reconnect_max_delay_s"), "reconnect_max_delay_s");
                 if (result.reconnect_max_delay_s < result.reconnect_initial_delay_s) {
                     throw hand::ValidationError("reconnect delay maximum is less than initial delay");
                 }
@@ -363,16 +482,7 @@ namespace linkerbot_hand_ros_cpp {
                 if (!result.discover && !result.transport_json.empty()) {
                     (void)make_device(result);
                 }
-                auto &runtime = result.runtime;
-                runtime.angle_mapping_path = cfg.angle_mapping_path;
-                runtime.command_timeout = cfg.command_timeout;
-                runtime.identity_timeout = cfg.identity_timeout;
-                runtime.transaction_timeout = cfg.transaction_timeout;
-                runtime.shutdown_timeout = cfg.shutdown_timeout;
-                runtime.command_rate_hz = cfg.command_rate_hz;
-                runtime.discrete_queue_capacity = cfg.discrete_queue_capacity;
-                runtime.recovery_attempts = cfg.recovery_attempts;
-                runtime.recovery_backoff = cfg.recovery_backoff;
+                result.runtime = runtime_config(cfg, cfg.model);
                 result.discovery.backends = {"socketcan"};
                 result.discovery.channels = parameter("channels").as_string_array();
                 result.discovery.total_timeout = duration(number("discovery_timeout_s"), "discovery_timeout_s");
@@ -387,7 +497,7 @@ namespace linkerbot_hand_ros_cpp {
                                                   std::filesystem::absolute(discovery_file).parent_path());
                 }
                 if (!result.discover) {
-                    validate_polling(result.polling, hand::declared_capabilities(cfg.model, cfg.side));
+                    resolve_polling(result, ros_capabilities(hand::declared_capabilities(cfg)));
                 }
             }
         };
@@ -396,9 +506,10 @@ namespace linkerbot_hand_ros_cpp {
                              const std::vector<rclcpp::Parameter> &overrides) {
         ParameterReader reader{node, overrides};
         reader.read_endpoint();
+        reader.read_protocol();
         reader.read_scheduling();
-        reader.read_polling();
         reader.read_policy();
+        reader.read_polling();
         reader.read_reconnect();
         reader.finish();
         return std::move(reader.result);
@@ -650,7 +761,10 @@ namespace linkerbot_hand_ros_cpp {
     }
     bool dynamic_parameter(const std::string &name) {
         if (name == "publish_rate_hz" || name == "diagnostic_rate_hz" || name == "angle_feedback" ||
-            name == "force_fn_hz" || name == "publish_command_history" || name == "diagnostics_verbose" ||
+            name == "force_hz" || name == "angle_echo_test" || name == "publish_command_history" ||
+            name == "diagnostics_verbose" ||
+            std::any_of(hand::kForceFields.begin(), hand::kForceFields.end(),
+                        [&](auto field) { return name == "force_" + std::string(field) + "_hz"; }) ||
             std::find(kUnavailableRates.begin(), kUnavailableRates.end(), name) != kUnavailableRates.end()) {
             return true;
         }
@@ -658,6 +772,12 @@ namespace linkerbot_hand_ros_cpp {
     }
 
     namespace {
+        std::unique_ptr<hand::HandDevice> socketcan_device(const hand::HandDeviceConfig &cfg) {
+            if (cfg.o6_protocol != hand::O6Protocol::kClassic) {
+                return make_o6_socketcan(cfg);
+            }
+            return std::make_unique<hand::HandDevice>(cfg);
+        }
         struct TransportReader {
             ~TransportReader() = default;
             explicit TransportReader(hand::HandDeviceConfig configuration) : cfg(std::move(configuration)) {}
@@ -715,7 +835,7 @@ namespace linkerbot_hand_ros_cpp {
             }
 
             void prepare_rates() {
-                caps = hand::declared_capabilities(cfg.model, cfg.side);
+                caps = hand::declared_capabilities(cfg);
                 nominal = integer("nominal_bitrate", caps.transport.nominal_bitrate.value_or(1000000));
                 data = integer("data_bitrate", caps.transport.data_bitrate.value_or(5000000));
                 if ((caps.transport.nominal_bitrate && nominal != *caps.transport.nominal_bitrate) ||
@@ -742,13 +862,14 @@ namespace linkerbot_hand_ros_cpp {
                         }
                     }
                 }
-                return std::make_unique<hand::HandDevice>(cfg);
+                return socketcan_device(cfg);
             }
 
             std::unique_ptr<hand::HandDevice> vendor_canfd() {
                 allowed({"backend", "device_index", "channel_index", "library_path", "nominal_bitrate", "data_bitrate",
                          "config_flags", "model", "can_type", "frame_type"});
-                if (caps.transport.kind != hand::TransportKind::kCanFd) {
+                if (caps.transport.kind != hand::TransportKind::kCanFd &&
+                    cfg.o6_protocol == hand::O6Protocol::kClassic) {
                     throw hand::UnsupportedOperationError("vendor_canfd requires a CAN FD device");
                 }
                 linkerbot::can::VendorCanFdTransport::Config transport;
@@ -765,7 +886,11 @@ namespace linkerbot_hand_ros_cpp {
                 if (value.isMember("library_path")) {
                     transport.library_path = string("library_path");
                 }
-                return std::make_unique<hand::HandDevice>(cfg, hand::make_minicanfd_transport_factory(transport));
+                auto factory = hand::make_minicanfd_transport_factory(transport);
+                if (cfg.o6_protocol != hand::O6Protocol::kClassic) {
+                    factory = hop_frame_factory(std::move(factory));
+                }
+                return std::make_unique<hand::HandDevice>(cfg, std::move(factory));
             }
 
             std::unique_ptr<hand::HandDevice> python_can() {
@@ -780,7 +905,7 @@ namespace linkerbot_hand_ros_cpp {
                         throw hand::ValidationError("interface_name is required");
                     }
                     cfg.interface_name = channel;
-                    return std::make_unique<hand::HandDevice>(cfg);
+                    return socketcan_device(cfg);
                 }
                 if (type == "pcan") {
                     linkerbot::can::PcanConfig transport;
@@ -809,7 +934,7 @@ namespace linkerbot_hand_ros_cpp {
     }
     std::unique_ptr<hand::HandDevice> make_device(const DriverConfig &configuration) {
         if (configuration.transport_json.empty()) {
-            return std::make_unique<hand::HandDevice>(configuration.device);
+            return socketcan_device(configuration.device);
         }
         TransportReader reader{configuration.device};
         reader.parse(configuration.transport_json);
@@ -827,12 +952,80 @@ namespace linkerbot_hand_ros_cpp {
         throw hand::UnsupportedOperationError("transport backend=" + backend + ": no corresponding C++ factory");
     }
 
+    void resolve_polling(DriverConfig &config, const hand::DeviceCapabilities &caps) {
+        // Rebuild the force selector from the requested rates when descriptor
+        // discovery or firmware capability checks change the set of fields.
+        auto &plan = config.polling;
+        plan.erase(
+            std::remove_if(plan.begin(), plan.end(),
+                           [](const auto &channel) { return channel.semantic == hand::TelemetrySemantic::kForce; }),
+            plan.end());
+        const auto *force = caps.telemetry_channel(hand::TelemetrySemantic::kForce);
+        const bool descriptor = force != nullptr && (force->raw_encoding == "o30_tactile_descriptor" ||
+                                                     force->raw_encoding == "hop_tactile_descriptor");
+        hand::PollingChannel channel;
+        channel.semantic = hand::TelemetrySemantic::kForce;
+        bool has_default = false;
+        double fastest = 0.0;
+        config.force_rates = config.explicit_force_rates;
+        for (auto &[name, hz] : config.force_rates) {
+            const auto field = caps.force_field(name);
+            const bool available = field.supported.value_or(true) && !field.firmware_unsupported;
+            if (available && (descriptor || name == "fn" || name == "fns")) {
+                has_default = true;
+                hz = std::max(hz, config.force_hz);
+            }
+            if (hz == 0.0) {
+                continue;
+            }
+            if (!available) {
+                if (field.firmware_unsupported) {
+                    throw hand::UnsupportedFirmwareError("firmware does not support force field: " + name);
+                }
+                throw hand::UnsupportedOperationError("unsupported force field: " + name);
+            }
+            fastest = std::max(fastest, hz);
+            // Native six-axis HOP exposes one shared descriptor read only.
+            if (config.device.runtime_behavior == hand::RuntimeBehavior::kPython) {
+                channel.force_fields.push_back({name, interval(hz)});
+            }
+        }
+        if (config.force_hz > 0 && !has_default) {
+            throw hand::UnsupportedOperationError("no default force fields are available");
+        }
+        if (fastest > 0) {
+            channel.interval = interval(fastest);
+            plan.push_back(std::move(channel));
+        }
+        validate_polling(plan, caps);
+    }
+
     void validate_polling(const hand::PollingPlan &plan, const hand::DeviceCapabilities &caps) {
         for (const auto &channel : plan) {
+            if (channel.semantic == hand::TelemetrySemantic::kForce && !channel.force_fields.empty()) {
+                // Each selected field resolves to its own (possibly shared)
+                // query. A model can offer fns without a separate fn query.
+                for (const auto &selected : channel.force_fields) {
+                    const auto field = caps.force_field(selected.field);
+                    if (!field.supported.value_or(true) || field.firmware_unsupported) {
+                        throw hand::PollingPlanError("requested force field is unavailable: " + selected.field);
+                    }
+                }
+                continue;
+            }
+            if (channel.semantic == hand::TelemetrySemantic::kAngles &&
+                channel.angle_feedback == hand::AngleFeedbackPolicy::kCommandFeedbackOnly) {
+                const auto *command = caps.command(hand::CommandSemantic::kAngles);
+                if (command == nullptr || !command->returns_current_state) {
+                    throw hand::PollingPlanError("angle command does not return current state");
+                }
+            }
             const auto *capability = caps.telemetry_channel(channel.semantic);
             if ((capability == nullptr) || !capability->can_query ||
                 capability->read_mode == hand::ReadMode::kCommandCache ||
-                capability->read_mode == hand::ReadMode::kCommandResponse) {
+                capability->read_mode == hand::ReadMode::kCommandResponse ||
+                std::find(caps.firmware_unsupported_telemetry.begin(), caps.firmware_unsupported_telemetry.end(),
+                          channel.semantic) != caps.firmware_unsupported_telemetry.end()) {
                 throw hand::PollingPlanError("requested channel does not support active polling");
             }
         }

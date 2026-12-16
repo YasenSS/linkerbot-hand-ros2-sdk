@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <linkerbot_hand_msgs/msg/force_sensor_value.hpp>
 #include <linkerbot_hand_msgs/msg/hand_command_status.hpp>
@@ -159,27 +161,27 @@ namespace linkerbot_hand_ros_cpp {
         return "internal";
     }
 
-    namespace {
-        // The public model spelling differs from the lower-case launch parameter.
-        std::string wire_model(hand::Model model) {
-            switch (model) {
-            case hand::Model::kL6:
-                return "L6";
-            case hand::Model::kO6:
-                return "O6";
-            case hand::Model::kL20Lite:
-                return "L20Lite";
-            case hand::Model::kL20:
-                return "L20";
-            case hand::Model::kL30:
-                return "L30";
-            case hand::Model::kO30:
-                return "O30";
-            default:
-                return "";
-            }
+    // The public model spelling differs from the lower-case launch parameter.
+    std::string wire_model(hand::Model model) {
+        switch (model) {
+        case hand::Model::kL6:
+            return "L6";
+        case hand::Model::kO6:
+            return "O6";
+        case hand::Model::kL20Lite:
+            return "L20Lite";
+        case hand::Model::kL20:
+            return "L20";
+        case hand::Model::kL30:
+            return "L30";
+        case hand::Model::kO30:
+            return "O30";
+        default:
+            return "";
         }
+    }
 
+    namespace {
         msg::NumericRange range(const hand::NumericRange &value) {
             msg::NumericRange result;
             result.minimum = value.minimum;
@@ -332,7 +334,96 @@ namespace linkerbot_hand_ros_cpp {
                        ? "available"
                        : "unsupported";
         }
+        // Keep the declaration order used by the Python ROS clients. Unsupported
+        // entries stay absent and new SDK entries keep their relative order.
+        template <class Capability, class Semantic>
+        void order_profile(std::vector<Capability> &items, std::initializer_list<Semantic> order) {
+            auto next = items.begin();
+            for (const auto semantic : order) {
+                const auto found =
+                    std::find_if(next, items.end(), [semantic](const auto &item) { return item.semantic == semantic; });
+                if (found != items.end()) {
+                    std::rotate(next, found, std::next(found));
+                    ++next;
+                }
+            }
+        }
     } // namespace
+
+    hand::DeviceCapabilities ros_capabilities(hand::DeviceCapabilities caps) {
+        using Command = hand::CommandSemantic;
+        using Stream = hand::TelemetrySemantic;
+        // Only the compact V25 SDK profile declares motion times. The Python
+        // O30 profile excludes these shared HOP objects for installed slots.
+        if (caps.model == hand::Model::kO30 && caps.command(Command::kMotionTimes) != nullptr) {
+            auto &commands = caps.commands;
+            commands.erase(std::remove_if(commands.begin(), commands.end(),
+                                          [](const auto &command) {
+                                              const auto key = command.semantic;
+                                              return key == Command::kAccelerations || key == Command::kTorqueLimits ||
+                                                     key == Command::kMotionTimes || key == Command::kStallThresholds;
+                                          }),
+                           commands.end());
+            auto &streams = caps.telemetry;
+            streams.erase(std::remove_if(streams.begin(), streams.end(),
+                                         [](const auto &stream) {
+                                             const auto key = stream.semantic;
+                                             return key == Stream::kConfiguredAccelerations ||
+                                                    key == Stream::kTorqueLimits || key == Stream::kVoltages ||
+                                                    key == Stream::kTorques || key == Stream::kMotionTimes ||
+                                                    key == Stream::kStallThresholds;
+                                         }),
+                          streams.end());
+        }
+        if (uses_descriptors(caps)) {
+            // Classic and HOP feedback have different ROS freshness windows.
+            // Keep the actual raw ranges and the channels provided by the SDK.
+            if (caps.model == hand::Model::kL6 || caps.model == hand::Model::kO6) {
+                for (auto &channel : caps.telemetry) {
+                    switch (channel.semantic) {
+                    case Stream::kAngles:
+                        channel.freshness_ms = 1000.0 / 15.0;
+                        break;
+                    case Stream::kConfiguredSpeeds:
+                    case Stream::kCurrentLimits:
+                        channel.freshness_ms = 100.0;
+                        break;
+                    case Stream::kCurrents:
+                    case Stream::kForce:
+                        channel.freshness_ms = 300.0;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+            order_profile(caps.telemetry,
+                          {Stream::kAngles, Stream::kMeasuredSpeeds, Stream::kConfiguredSpeeds,
+                           Stream::kConfiguredAccelerations, Stream::kTorqueLimits, Stream::kTemperatures,
+                           Stream::kForce, Stream::kCurrents, Stream::kCurrentLimits, Stream::kTorques, Stream::kFaults,
+                           Stream::kVoltages});
+        } else if (caps.model == hand::Model::kL6) {
+            order_profile(caps.commands, {Command::kAngles, Command::kTorques, Command::kPositionKp,
+                                          Command::kPositionKd, Command::kTorqueKd});
+            order_profile(caps.telemetry,
+                          {Stream::kTorques, Stream::kPositionKp, Stream::kPositionKd, Stream::kTorqueKd,
+                           Stream::kAngles, Stream::kConfiguredSpeeds, Stream::kCurrentLimits, Stream::kForce,
+                           Stream::kTemperatures, Stream::kCurrents});
+        } else if (caps.model == hand::Model::kL20Lite) {
+            order_profile(caps.commands, {Command::kAngles, Command::kStallThresholds, Command::kStallDetectionTimes,
+                                          Command::kStallHoldCurrents});
+            order_profile(caps.telemetry,
+                          {Stream::kStallThresholds, Stream::kStallDetectionTimes, Stream::kStallHoldCurrents,
+                           Stream::kConfiguredSpeeds, Stream::kCurrentLimits, Stream::kConfiguredAccelerations,
+                           Stream::kAngles, Stream::kMeasuredSpeeds, Stream::kCurrents, Stream::kForce,
+                           Stream::kForceFns, Stream::kForceFts, Stream::kForceFds, Stream::kForcePx});
+        } else {
+            order_profile(caps.telemetry,
+                          {Stream::kAngles, Stream::kConfiguredSpeeds, Stream::kConfiguredAccelerations,
+                           Stream::kMeasuredSpeeds, Stream::kCurrents, Stream::kCurrentLimits, Stream::kForce});
+        }
+        return caps;
+    }
 
     msg::HandDeviceDescription device_description(const hand::DeviceCapabilities &caps,
                                                   const std::optional<hand::DeviceIdentity> &identity,
@@ -342,7 +433,10 @@ namespace linkerbot_hand_ros_cpp {
         result.verified = identity.has_value();
         result.model = wire_model(caps.model);
         result.side = side_name(caps.side);
-        result.protocol = (caps.model == hand::Model::kO30 || uses_descriptors(caps)) ? "hop" : "legacy";
+        result.protocol =
+            (caps.operations.read_can_configuration || caps.model == hand::Model::kO30 || uses_descriptors(caps))
+                ? "hop"
+                : "legacy";
         result.transport = caps.transport.kind == hand::TransportKind::kCan ? "can" : "can_fd";
         result.enable = caps.operations.enable;
         result.disable = caps.operations.disable;
@@ -356,6 +450,12 @@ namespace linkerbot_hand_ros_cpp {
             stream.semantic = semantic_name(channel.semantic);
             stream.channel_names = std::vector<std::string>(channel.channels.begin(), channel.channels.end());
             stream.stale_after_s = channel.freshness_ms.value_or(0.0) / 1000.0;
+        }
+        // L20's declared matrix is not evidence of a present sensor. Wait for
+        // the verified profile before advertising any tactile layout.
+        if (caps.model == hand::Model::kL20 && !identity && force == nullptr) {
+            result.tactile_state = "undiscovered";
+            return result;
         }
         result.sensors = sensor_layouts(caps, force);
         result.tactile_state = tactile_state(caps, result.sensors);
@@ -379,18 +479,27 @@ namespace linkerbot_hand_ros_cpp {
         return result;
     }
 
+    std::string ros_serial_number(const hand::DeviceIdentity &value) {
+        // Python HOP uses the complete UID as its serial. The SDK may also
+        // expose a shorter product-code component shared by several devices.
+        if (value.device_uid) {
+            return *value.device_uid;
+        }
+        return value.serial_number.value_or("");
+    }
+
     msg::HandDeviceInfo device_info(const hand::DeviceIdentity &value) {
         msg::HandDeviceInfo result;
         result.model = wire_model(value.model);
         result.side = side_name(value.side);
-        result.serial_number = value.serial_number.value_or("");
+        result.serial_number = ros_serial_number(value);
         result.product_code = value.product_code.value_or("");
         result.pcb_version.text = value.hardware_version.value_or("");
         result.firmware_version.text = value.firmware_version.value_or("");
         result.mechanical_version.text = value.mechanical_version.value_or("");
         result.protocol_name = value.protocol_name.value_or("");
         result.protocol_version = value.protocol_version.value_or("");
-        result.microcontroller_uid = value.device_uid.value_or("");
+        // The unified SDK does not expose HOP's separate MCU UID register.
         return result;
     }
 

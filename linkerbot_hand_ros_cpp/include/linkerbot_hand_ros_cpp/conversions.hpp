@@ -11,6 +11,8 @@
 
 namespace linkerbot_hand_ros_cpp {
     namespace msg = linkerbot_hand_msgs::msg;
+    std::string wire_model(hand::Model model);
+    hand::DeviceCapabilities ros_capabilities(hand::DeviceCapabilities caps);
     std::string semantic_name(hand::CommandSemantic value);
     std::string semantic_name(hand::TelemetrySemantic value);
     builtin_interfaces::msg::Time project_time(std::chrono::steady_clock::time_point value, const rclcpp::Time &now);
@@ -19,6 +21,7 @@ namespace linkerbot_hand_ros_cpp {
                                                   uint64_t generation, const hand::ForceSample *force = nullptr);
     std::vector<msg::SensorInfo> sensor_info(const hand::DeviceCapabilities &caps,
                                              const hand::ForceSample *force = nullptr);
+    std::string ros_serial_number(const hand::DeviceIdentity &value);
     msg::HandDeviceInfo device_info(const hand::DeviceIdentity &value);
     msg::HandJointState angles(const hand::AngleSample &value, const hand::DeviceCapabilities &caps,
                                const rclcpp::Time &now);

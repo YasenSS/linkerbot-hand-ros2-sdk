@@ -1,31 +1,59 @@
 /**:
   ros__parameters:
-    model: l6
-    side: left
-    channel: can0
-    address: -1
-    host_address: -1
-    discover: false
-    command_timeout_s: 0.1
-    identity_timeout_s: 1.0
-    transaction_timeout_s: 0.1
-    shutdown_timeout_s: 2.0
+    publish_joint_states: false
+    publish_command_history: false
+    model: 'l6'
+    side: 'left'
+    protocol: ''
+    hop_transport: ''
+    hop_request_id: -1
+    hop_brs: false
+    o30_tactile_batch_reads: true
+    transport_json: '{"backend":"socketcan","channel":"can0"}'
     command_rate_hz: 250.0
     discrete_queue_capacity: 16
-    max_tracked_commands: 1024
+    mailbox_capacity: 256
+    route_queue_capacity: 256
+    identity_timeout_s: 0.2
+    transaction_timeout_s: 0.0
+    shutdown_timeout_s: 2.0
+    auto_reconnect: false
+    reconnect_initial_delay_s: 0.1
+    reconnect_max_delay_s: 2.0
+    recovery_max_attempts: 3
+    recovery_timeout_s: 5.0
+    recovery_retry_delay_s: 0.2
     publish_rate_hz: 100.0
     diagnostic_rate_hz: 1.0
+    diagnostics_verbose: false
     angles_hz: 100.0
+    angle_feedback: 'adaptive'
     speeds_hz: 0.0
-    current_hz: 0.0
-    temperature_hz: 0.0
-    faults_hz: 0.0
-    voltage_hz: 0.0
-    torques_hz: 0.0
     force_hz: 0.0
+    force_fn_hz: 0.0
     force_fns_hz: 0.0
     force_ft_hz: 0.0
     force_fts_hz: 0.0
     force_fd_hz: 0.0
     force_fds_hz: 0.0
     force_px_hz: 0.0
+    force_xyz_hz: 0.0
+    force_xs_hz: 0.0
+    force_ys_hz: 0.0
+    force_zs_hz: 0.0
+    force_t_hz: 0.0
+    force_x_hz: 0.0
+    force_y_hz: 0.0
+    force_z_hz: 0.0
+    temperature_hz: 0.0
+    current_hz: 0.0
+    faults_hz: 0.0
+    torques_hz: 0.0
+    voltage_hz: 0.0
+    discover: false
+    channel: can0
+    address: -1
+    host_address: -1
+    command_timeout_s: 0.1
+    max_tracked_commands: 1024
+    discovery_timeout_s: 10.0

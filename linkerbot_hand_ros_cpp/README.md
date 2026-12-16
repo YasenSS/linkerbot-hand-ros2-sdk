@@ -9,7 +9,9 @@
 
 ## 构建
 
-以下示例使用 Ubuntu 24.04 和 ROS 2 Jazzy。将三个仓库放在同一目录下。
+以下示例使用 Ubuntu 24.04、ROS 2 Jazzy、CMake 3.18 及以上版本和 `patch`。
+将三个仓库放在同一目录下。CI 验证使用 [Hand SDK f4802e2](https://github.com/linker-bot/linkerbot-hand-cpp-sdk/commit/f4802e276b9e30ed07b7ba16cb49cb7613bffa10)
+和 [Transport 0e19003](https://github.com/linker-bot/linkerbot-transport-cpp/commit/0e190032d65ed0b315337b45b3779cf4f650ed68)。早期 0.3 版本缺少运行策略和设备端 CAN 配置 API。
 
 ```text
 sdk-build/
@@ -38,7 +40,9 @@ ros2 interface show linkerbot_hand_msgs/msg/HandJointState
 ros2 pkg prefix linkerbot_hand_ros_cpp
 ```
 
-也可使用已安装的 C++ SDK 0.3.x。将 SDK 安装前缀加入 `CMAKE_PREFIX_PATH`，并将
+配套构建会校验 SDK 源文件指纹，在构建目录应用 [f4802e2 兼容补丁](cmake/hand-f4802e2.patch)，
+修正经典 L6 的堵转缓存键名，并接入 O30 V25 的确认式参数保存。SDK 源码目录保持不变。
+已安装的 SDK 需自行包含等效修复。使用时将 SDK 安装前缀加入 `CMAKE_PREFIX_PATH`，并将
 `LINKERBOT_HAND_SOURCE_DIR` 置空。通信 SDK 导出的 CMake 包名是 `linkerbot-comm`。
 本包不依赖 Python Hand SDK。ROS launch 及附带的纯 ROS 客户端工具使用系统 Python。
 设备 I/O 和 ROS 驱动节点使用 C++。Humble 需要在对应环境另行验证。
@@ -100,8 +104,8 @@ ros2 lifecycle set /linkerbot_hand cleanup
 ```
 
 configure 创建配置，activate 打开设备并执行身份校验、初始化及轮询。
-deactivate 停止接纳命令并关闭 SDK，cleanup 释放设备。手动 deactivate 后需显式激活。
-未激活时，依赖设备的业务调用返回 `device_not_ready`。
+deactivate 移除命令订阅、停止轮询并保留 SDK 连接。cleanup 关闭连接并释放设备。
+配置后尚未激活时，依赖设备的业务请求会返回 `device_not_ready`。
 
 启动参数支持 Python ROS2 的全部公开参数名，另保留 `channel`、`address`、
 `host_address`、`command_timeout_s`、`angle_mapping_path` 等 C++ 参数。
@@ -109,9 +113,9 @@ deactivate 停止接纳命令并关闭 SDK，cleanup 释放设备。手动 deact
 `params_file` 可加载 YAML。显式 launch 参数覆盖 YAML。
 
 采样频率、`publish_rate_hz`、`diagnostic_rate_hz` 可运行时更新，0 表示暂停对应项。
-型号、端点、队列及 SDK 连接配置在 cleanup 后才能更改。`angle_feedback` 当前仅支持
-`query_only`，其他策略明确拒绝。轮询非零范围为 `0.001..1000 Hz`，按 SDK 整数毫秒
-周期向上取整。提高发布频率无法提高设备实际采样频率。
+型号、端点、队列及 SDK 连接配置在 cleanup 后才能更改。默认 `angle_feedback=adaptive`，
+支持主动查询的型号可选 `query_only`，命令能返回实测角度时可选 `command_feedback_only`。
+六轴 HOP 后端使用主动查询。非零轮询频率最高为 1000 Hz，周期按 SDK 整数毫秒向上取整。
 
 `publish_joint_states` 默认关闭。启动时设为 `true` 可在 `~/joint_states` 上获取
 `sensor_msgs/msg/JointState`，其中 `position` 使用设备协议原值，按弧度处理前必须先转换。
@@ -124,9 +128,11 @@ ros2 param set /linkerbot_hand publish_command_history true
 ros2 param set /linkerbot_hand diagnostics_verbose true
 ```
 
-型号不支持的轮询会被拒绝。驱动支持 `auto_reconnect`、重连退避、恢复次数及重试间隔。
-`protocol`、`hop_*`、`o30_tactile_batch_reads`、`recovery_timeout_s`、
-`mailbox_capacity` 和 `route_queue_capacity` 只接受兼容默认值。
+型号不支持的轮询会被拒绝。驱动支持 `auto_reconnect`、重连退避、恢复次数和
+`recovery_timeout_s`。可通过 `mailbox_capacity` 与 `route_queue_capacity` 配置队列。
+经典 L6/O6、L20Lite、L20、L30 和 O30 V25 使用 SDK 内置的 Python 兼容策略，运行时保持纯 C++。
+`angle_echo_test` 只能在激活后手动开启，测试期间独占命令和管理操作，5 秒内未续租就停止。
+测试会把实测角度作为目标发回设备，使用前需确认设备周围安全。
 
 ## 连接、发现与多手
 
@@ -138,7 +144,7 @@ C++ transport，不会导入 Python SDK。任意 Python 插件及未映射选项
 ros2 launch linkerbot_hand_ros_cpp hand.launch.py model:=l30 side:=not_applicable \
   transport_json:='{"backend":"socketcan","channel":"can0"}'
 
-# 单手发现，在 activate 时执行扫描，必须唯一匹配
+# 单手发现，先扫描并要求唯一匹配，再创建驱动节点
 ros2 launch linkerbot_hand_ros_cpp hand.launch.py discover:=true channels:=can0
 
 # 静态多手，示例默认 autostart=false，不连接设备
@@ -152,6 +158,8 @@ ros2 launch linkerbot_hand_ros_cpp multi_hand.launch.py \
 ros2 launch linkerbot_hand_ros_cpp multi_hand.launch.py config:=/tmp/hands.yaml
 ```
 
+单手默认发现路径会在创建节点前探测设备，`autostart=false` 只阻止自动配置和激活。
+显式指定自定义 `params_file` 时，由节点在激活阶段扫描。
 发现可通过 `discovery_config` 配置 SocketCAN、PCAN、SLCAN、MiniCANFD 的原生 SDK
 后端，模板位于 [config](config)。部署文件使用 Python 相同的 schema/version。
 多手各自有 namespace，全组 configure 成功后才逐一 activate，失败逆序回滚。
@@ -169,13 +177,15 @@ ros2 launch linkerbot_hand_ros_cpp multi_hand.launch.py config:=/tmp/hands.yaml
   读取触觉布局使用 `~/get_sensor_info`。实时触觉数据按字段发布到 `~/state/force_*`。
 - 故障信息发布到 `/diagnostics`。使用 `~/interface_support` 查询当前设备的支持情况。
   驱动不会为缺失的状态发送占位样本。
-- 不支持的业务操作返回 `unsupported_operation`。其中 `~/can_configuration` 的
-  `ConfigureCAN` 响应使用 `success=false` 和 `message` 表示不支持，设备配置保持不变。
+- 驱动按设备能力创建服务和状态话题，激活后才订阅命令。停用会停止轮询并保留连接，
+  cleanup 释放设备并销毁配置阶段创建的接口。
+- `~/can_configuration` 在所有阶段都可见，仅激活后可调用。支持的 HOP 设备可读回配置，
+  写入前校验设备序列号，具体切换条件见接口对照。
 - 被拒绝的话题命令在 `~/command/status` 返回 `FAILED`，保留 `client_id` 和
   `user_sequence`。`command_id=0` 表示 SDK 接纳前拒绝。
 
-普通读取 `timeout_s` 必须有限、正数且小于 `shutdown_timeout_s / 2`。
-`~/recover` 的 `timeout_s` 不能小于 SDK 的 `shutdown_timeout_s`，SDK 恢复使用共享超时预算。
+读取与 `~/recover` 的 `timeout_s` 必须是有限正数，并满足
+`timeout_s + max(0.05, timeout_s * 0.1) < shutdown_timeout_s`。
 离散操作 `SubmitCommand` 的请求是空对象 `{}`。服务返回 `accepted=true` 后，
 通过返回的 `command_id` 和 `~/command/status` 跟踪结果。
 完整的 28 个业务服务及型号限制见 [接口对照](docs/python_ros2_parity.md)。
@@ -238,4 +248,8 @@ colcon test-result --test-result-base build/cpp-v3/linkerbot_hand_ros_cpp/test_r
 构建。契约测试只读 Python ROS 源码，默认从仓库根目录的 `linkerbot_hand_ros` 读取。可用
 `LINKERBOT_PYTHON_ROS_BASELINE` 指向另一份只读基准。测试用内存 FakeTransport 运行真实
 SDK codec/runtime，并启动无硬件 ROS 节点检查图接口、工具及配置失败回滚。
-这些检查不替代适配器、CAN FD 与六种型号的真机验收。
+[配置态接口清单](test/python_graph.json) 由真实 Python 节点生成，覆盖六种型号及九种协议组合。
+在已安装 Python SDK 并加载 Python ROS 包的独立环境，可执行
+`python3 tests/cpp/capture_python_graph.py > /tmp/python_graph.json` 并用
+`diff -u linkerbot_hand_ros_cpp/test/python_graph.json /tmp/python_graph.json` 检查上游变化。
+六轴 HOP 的已知缺项在测试中逐一列出。这些检查不替代适配器、CAN FD 与各型号的真机验收。

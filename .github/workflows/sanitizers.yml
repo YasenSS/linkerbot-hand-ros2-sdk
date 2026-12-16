@@ -15,7 +15,7 @@ concurrency:
 
 env:
   HAND_REPOSITORY: ${{ vars.LINKERBOT_HAND_CPP_REPOSITORY || format('{0}/linkerbot-hand-cpp-sdk', github.repository_owner) }}
-  HAND_REF: ${{ vars.LINKERBOT_HAND_CPP_REF || 'd88813f302553f056bfdd71b40b037738bd6975a' }}
+  HAND_REF: ${{ vars.LINKERBOT_HAND_CPP_REF || 'f4802e276b9e30ed07b7ba16cb49cb7613bffa10' }}
   COMM_REPOSITORY: ${{ vars.LINKERBOT_COMM_REPOSITORY || format('{0}/linkerbot-transport-cpp', github.repository_owner) }}
   COMM_REF: ${{ vars.LINKERBOT_COMM_REF || '0e190032d65ed0b315337b45b3779cf4f650ed68' }}
 

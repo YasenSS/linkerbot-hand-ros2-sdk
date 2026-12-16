@@ -124,7 +124,14 @@ namespace {
             if (value.isBool()) {
                 result.emplace_back(key, value.asBool());
             } else if (value.type() == Json::intValue || value.type() == Json::uintValue) {
-                result.emplace_back(key, value.asInt64());
+                // YAML permits integral literals for ROS double-valued rates and durations.
+                const bool rate = key.size() >= 3 && key.compare(key.size() - 3, 3, "_hz") == 0;
+                const bool seconds = key.size() >= 2 && key.compare(key.size() - 2, 2, "_s") == 0;
+                if (rate || seconds) {
+                    result.emplace_back(key, value.asDouble());
+                } else {
+                    result.emplace_back(key, value.asInt64());
+                }
             } else if (value.isDouble()) {
                 result.emplace_back(key, value.asDouble());
             } else if (value.isString()) {
@@ -167,8 +174,8 @@ namespace {
         if (const auto host_id = candidate.address().host_id()) {
             address["host_id"] = host_id.value();
         }
-        if (const auto serial_number = candidate.identity().serial_number) {
-            result["serial_number"] = serial_number.value();
+        if (const auto serial = driver::ros_serial_number(candidate.identity()); !serial.empty()) {
+            result["serial_number"] = serial;
         }
         if (const auto product_code = candidate.identity().product_code) {
             result["product_code"] = product_code.value();
@@ -353,6 +360,11 @@ namespace {
             if (!deployment["hands"].isArray() || deployment["hands"].empty()) {
                 throw hand::ValidationError("deployment hands must be nonempty");
             }
+            for (auto &binding : deployment["hands"]) {
+                if (binding.isObject() && !binding.isMember("parameters")) {
+                    binding["parameters"] = Json::Value(Json::objectValue);
+                }
+            }
         }
 
         void configure_discovery() {
@@ -377,7 +389,8 @@ namespace {
                 const auto &key = value.get_name();
                 if (key == "model" || key == "side" || key == "channel" || key == "transport_json" ||
                     key == "address" || key == "host_address" || key == "discover" || key == "channels" ||
-                    key == "discovery_config") {
+                    key == "discovery_config" || key == "protocol" || key == "hop_transport" ||
+                    key == "hop_request_id" || key == "hop_brs") {
                     throw hand::ValidationError("discovered hand runtime parameters cannot override its endpoint");
                 }
                 if (!configuration->has_parameter(key)) {
@@ -414,13 +427,16 @@ namespace {
 
         void validate_binding(const Json::Value &binding, std::set<std::string> &bindings,
                               std::set<std::string> &physical) {
-            const auto ns = driver::normalize_namespace(binding["namespace"].asString(), owner->get_namespace());
+            if (!binding.isObject() || binding.size() != 3 || !binding["namespace"].isString() ||
+                !binding.isMember("match") || !binding["parameters"].isObject()) {
+                throw hand::ValidationError("hand requires namespace, match and optional parameters");
+            }
+            const auto name = binding["namespace"].asString();
+            const auto ns = name == "/" && deployment["hands"].size() == 1
+                                ? name
+                                : driver::normalize_namespace(name, owner->get_namespace());
             if (!bindings.insert(ns).second) {
                 throw hand::ValidationError("duplicate namespace");
-            }
-            if (!binding.isObject() || binding.size() != 3 || !binding.isMember("namespace") ||
-                !binding.isMember("match") || !binding.isMember("parameters")) {
-                throw hand::ValidationError("hand requires namespace, match, parameters");
             }
             const auto &endpoint = binding["match"];
             validate_endpoint(endpoint);
@@ -467,7 +483,8 @@ namespace {
                 const auto &key = value.get_name();
                 if (key == "model" || key == "side" || key == "channel" || key == "transport_json" ||
                     key == "address" || key == "host_address" || key == "discover" || key == "channels" ||
-                    key == "discovery_config") {
+                    key == "discovery_config" || key == "protocol" || key == "hop_transport" ||
+                    key == "hop_request_id" || key == "hop_brs") {
                     throw hand::ValidationError("discovery parameters must not override endpoint: " + key);
                 }
             }
@@ -581,7 +598,7 @@ namespace {
             }
             std::set<std::string> unique;
             for (size_t i = 0; i < names.size(); ++i) {
-                const auto ns = mode == "single" && names[i] == "/"
+                const auto ns = discover && names.size() == 1 && names[i] == "/"
                                     ? std::string("/")
                                     : driver::normalize_namespace(names[i], owner->get_namespace());
                 if (!unique.insert(ns).second) {
@@ -598,21 +615,12 @@ namespace {
                     const auto candidate = selected[i];
                     auto values = parameters(runtime_parameters[i]);
                     values.emplace_back("model", driver::model_name(candidate.model()));
+                    values.emplace_back("transport_json", std::string());
                     values.emplace_back(
                         "side", candidate.model() == hand::Model::kL30 ? "" : driver::side_name(candidate.side()));
                     options.parameter_overrides(values);
                     factory = [candidate](const hand::HandDeviceConfig &cfg) {
-                        hand::HandRuntimeConfig runtime;
-                        runtime.angle_mapping_path = cfg.angle_mapping_path;
-                        runtime.command_timeout = cfg.command_timeout;
-                        runtime.identity_timeout = cfg.identity_timeout;
-                        runtime.transaction_timeout = cfg.transaction_timeout;
-                        runtime.shutdown_timeout = cfg.shutdown_timeout;
-                        runtime.command_rate_hz = cfg.command_rate_hz;
-                        runtime.discrete_queue_capacity = cfg.discrete_queue_capacity;
-                        runtime.recovery_attempts = cfg.recovery_attempts;
-                        runtime.recovery_backoff = cfg.recovery_backoff;
-                        return candidate.create_hand_device(runtime);
+                        return candidate.create_hand_device(driver::runtime_config(cfg, candidate.model()));
                     };
                 } else if (device_parameters.isMember(names[i])) {
                     options.parameter_overrides(parameters(device_parameters[names[i]]));
@@ -630,10 +638,7 @@ namespace {
         void validate_physical_nodes() {
             std::set<std::string> physical;
             for (const auto &node : nodes) {
-                driver::DriverConfig endpoint;
-                endpoint.device.interface_name = node->get_parameter("channel").as_string();
-                endpoint.transport_json = node->get_parameter("transport_json").as_string();
-                const auto key = driver::physical_channel(endpoint);
+                const auto key = driver::physical_channel(driver::read_config(*node));
                 if (!physical.insert(key).second) {
                     throw hand::ValidationError("duplicate physical channel: " + key);
                 }
@@ -645,6 +650,9 @@ namespace {
                     return node->configure().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE;
                 })) {
                 throw hand::LifecycleError("group configure failed");
+            }
+            if (!discover) {
+                validate_physical_nodes();
             }
             if (std::any_of(nodes.begin(), nodes.end(), [](const auto &node) {
                     return node->activate().id() != lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE;
@@ -687,14 +695,13 @@ namespace {
                 discover_devices();
             }
             create_nodes();
-            if (!discover) {
-                validate_physical_nodes();
-            }
             if (!autostart_override.empty()) {
                 autostart = autostart_override == "true";
             }
             if (autostart) {
                 activate_nodes();
+            } else if (!discover) {
+                validate_physical_nodes();
             }
             spin();
         }

@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.16)
+cmake_minimum_required(VERSION 3.18)
 project(linkerbot_hand_ros_cpp VERSION 3.0.0 LANGUAGES CXX)
 
 # Keep diagnostics local to this package; source SDKs inherit sanitizer flags.
@@ -32,13 +32,19 @@ if(LINKERBOT_HAND_SOURCE_DIR)
   set(LINKERBOT_BUILD_TESTS OFF CACHE BOOL "" FORCE)
   set(LINKERBOT_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
   set(LINKERBOT_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+  if(NOT EXISTS "${LINKERBOT_HAND_SOURCE_DIR}/src/hand/unified/python_state.cpp")
+    message(FATAL_ERROR "The C++ ROS driver needs a Hand SDK with Python runtime policies. See README.md for the tested revision.")
+  endif()
   add_subdirectory("${LINKERBOT_HAND_SOURCE_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/sdk")
+  include(cmake/hand_sdk_compat.cmake)
+  apply_hand_sdk_compat()
 else()
   find_package(linkerbot-hand-cpp 0.3 CONFIG REQUIRED)
 endif()
 
 add_library(hand_driver STATIC
-  src/driver_config.cpp src/container_configuration.cpp src/conversions.cpp src/faults.cpp src/commands.cpp src/hand_node.cpp)
+  src/angle_echo_test.cpp src/driver_diagnostics.cpp
+  src/driver_config.cpp src/container_configuration.cpp src/conversions.cpp src/faults.cpp src/commands.cpp src/can_settings.cpp src/hand_node.cpp)
 target_compile_features(hand_driver PUBLIC cxx_std_17)
 target_include_directories(hand_driver PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -61,20 +67,23 @@ install(PROGRAMS scripts/angle_command scripts/angle_controller scripts/state_mo
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   find_package(ament_cmake_pytest REQUIRED)
-  ament_add_gtest(test_driver test/test_driver.cpp)
+  ament_add_gtest(test_driver test/test_driver.cpp test/test_can_settings.cpp test/test_description.cpp)
   target_link_libraries(test_driver hand_driver)
+  ament_add_gtest(test_angle_echo test/test_angle_echo.cpp)
+  target_link_libraries(test_angle_echo hand_driver)
   set_tests_properties(test_driver PROPERTIES
     ENVIRONMENT "ROS_LOCALHOST_ONLY=1;ROS_LOG_DIR=/tmp/linkerbot-cpp-test-logs"
     TIMEOUT 90)
   ament_add_pytest_test(test_launch test/test_launch.py
     TIMEOUT 60 ENV "ROS_LOCALHOST_ONLY=1" "ROS_LOG_DIR=/tmp/linkerbot-cpp-launch-test-logs")
   ament_add_pytest_test(test_configuration test/test_configuration.py TIMEOUT 30)
+  ament_add_pytest_test(test_client_parity test/test_client_parity.py TIMEOUT 30)
   ament_add_pytest_test(test_contract test/test_contract.py
     TIMEOUT 90 ENV "ROS_LOCALHOST_ONLY=1" "ROS_LOG_DIR=/tmp/linkerbot-cpp-contract-test-logs")
 endif()
 set(driver_targets hand_driver hand_node hand_container)
 if(TARGET test_driver)
-  list(APPEND driver_targets test_driver)
+  list(APPEND driver_targets test_driver test_angle_echo)
 endif()
 foreach(driver_target IN LISTS driver_targets)
   if(MSVC)

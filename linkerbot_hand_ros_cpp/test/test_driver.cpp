@@ -1,5 +1,6 @@
-#include "linkerbot/can/message.hpp"
+#include "fake_hand.hpp"
 #include "linkerbot/hand/api/commands.hpp"
+#include "linkerbot/hand/api/config.hpp"
 #include "linkerbot/hand/api/device.hpp"
 #include "linkerbot/hand/api/readings.hpp"
 #include "linkerbot/hand/api/snapshot.hpp"
@@ -33,7 +34,6 @@
 #include <linkerbot_hand_msgs/msg/hand_force_field.hpp>
 #include <linkerbot_hand_msgs/msg/hand_joint_command.hpp>
 #include <linkerbot_hand_msgs/msg/hand_joint_state.hpp>
-#include <linkerbot_hand_msgs/msg/hand_raw_command.hpp>
 #include <linkerbot_hand_msgs/msg/hand_stall_protection_state.hpp>
 #include <linkerbot_hand_msgs/msg/hand_state_telemetry.hpp>
 #include <linkerbot_hand_msgs/srv/configure_can.hpp>
@@ -64,40 +64,7 @@ namespace msg = linkerbot_hand_msgs::msg;
 namespace srv = linkerbot_hand_msgs::srv;
 using namespace std::chrono_literals;
 
-// Exercise the actual SDK codec/runtime through an in-memory CAN endpoint.
-// No fake runtime mode is exposed in the installed driver.
-namespace {
-    std::vector<linkerbot::can::Message> reply(const linkerbot::can::Message &request) {
-        if (request.data[0] == 0xC0) {
-            const std::string identity = "LHL6-1-123-L";
-            std::vector<linkerbot::can::Message> result;
-            for (size_t part = 0; part < 4; ++part) {
-                linkerbot::can::Message response{};
-                response.id = request.id;
-                response.dlc = 8;
-                response.data[0] = 0xC0;
-                response.data[1] = part;
-                for (size_t i = 0; i < 6 && part * 6 + i < identity.size(); ++i) {
-                    response.data[i + 2] = identity[part * 6 + i];
-                }
-                result.push_back(response);
-            }
-            return result;
-        }
-        auto response = request;
-        response.dlc = 7;
-        if (request.data[0] == 0xC1) {
-            response.dlc = 5;
-        } else if (request.data[0] == 0xC2 || request.data[0] == 0xC4) {
-            response.dlc = 4;
-        }
-        for (size_t i = 1; i < response.dlc; ++i) {
-            response.data[i] = request.dlc > 1 ? request.data[i] : uint8_t(64);
-        }
-        return {response};
-    }
-
-} // namespace
+using driver::test::reply;
 
 class DriverTest : public testing::Test {
 protected:
@@ -248,8 +215,12 @@ TEST_F(DriverTest, RealSdkPublishesAnglesAndCommandDelivery) {
     pub->publish(command);
     ASSERT_TRUE(until([&] { return delivered; }));
     ASSERT_EQ(node->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    EXPECT_TRUE(sdk->is_open());
+    EXPECT_FALSE(sdk->get_health().polling_active);
+    ASSERT_TRUE(until([&] { return pub->get_subscription_count() == 0; }));
     ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
-    EXPECT_EQ(transports, 2);
+    ASSERT_TRUE(until([&] { return pub->get_subscription_count() == 1; }));
+    EXPECT_EQ(transports, 1);
     node->deactivate();
     node->cleanup();
 }
@@ -420,12 +391,12 @@ TEST_F(DriverTest, RecoveryHonorsConfiguredBudgetAndChangesGeneration) {
     auto service = client->create_client<linkerbot_hand_msgs::srv::Recover>(topic("recover"));
     ASSERT_TRUE(until([&] { return service->service_is_ready(); }));
     auto request = std::make_shared<linkerbot_hand_msgs::srv::Recover::Request>();
-    request->timeout_s = 0.01;
+    request->timeout_s = 1.9;
     auto rejected = service->async_send_request(request);
     ASSERT_TRUE(until([&] { return rejected.wait_for(0ms) == std::future_status::ready; }));
-    EXPECT_EQ(rejected.get()->error_code, "unsupported_operation");
+    EXPECT_EQ(rejected.get()->error_code, "validation");
     EXPECT_EQ(sdk->get_health().connection_generation, generation);
-    request->timeout_s = 2.0;
+    request->timeout_s = 1.5;
     auto future = service->async_send_request(request);
     ASSERT_TRUE(until([&] { return future.wait_for(0ms) == std::future_status::ready; }));
     const auto response = future.get();
@@ -605,51 +576,50 @@ TEST(Conversions, ForceFieldDistinguishesMissingSensorInvalidPointAndTrueZero) {
     EXPECT_THROW(driver::force_field(input, caps, rclcpp::Time(0LL)), hand::ValidationError);
 }
 
-TEST_F(DriverTest, UnsupportedServicesRemainDiscoverableAndNeverTouchBus) {
+TEST_F(DriverTest, UnsupportedServicesAndCommandSubscriptionsAreAbsent) {
     make({rclcpp::Parameter("angles_hz", 0.0)});
-    node->configure();
-    node->activate();
+    ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
     const auto frames = requests.load();
-    auto service = client->create_client<linkerbot_hand_msgs::srv::GetRawValues>(topic("get_torques_limits"));
-    ASSERT_TRUE(until([&] { return service->service_is_ready(); }));
-    auto request = std::make_shared<linkerbot_hand_msgs::srv::GetRawValues::Request>();
-    request->timeout_s = 0.2;
-    auto future = service->async_send_request(request);
-    ASSERT_TRUE(until([&] { return future.wait_for(0ms) == std::future_status::ready; }));
-    const auto response = future.get();
+    ASSERT_TRUE(until([&] { return client->count_subscribers(topic("command/angles")) == 1; }));
+    const auto services = client->get_service_names_and_types();
+    EXPECT_EQ(services.count(topic("get_current_limits")), 1u);
+    EXPECT_EQ(services.count(topic("get_torques_limits")), 0u);
+    EXPECT_EQ(services.count(topic("enable")), 0u);
+    EXPECT_EQ(client->count_subscribers(topic("command/torques_limits")), 0u);
+    EXPECT_EQ(requests.load(), frames);
+}
+
+TEST_F(DriverTest, AngleEchoCannotStartFromLaunchOrBeforeActivation) {
+    make({rclcpp::Parameter("angle_echo_test", true)});
+    ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    EXPECT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    EXPECT_EQ(transports, 0);
+    ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("angle_echo_test", false)).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("angle_echo_test", true)).successful);
+    EXPECT_EQ(transports, 0);
+}
+
+TEST_F(DriverTest, ActiveEchoExcludesManagementAndRateChangesUntilStopped) {
+    make({rclcpp::Parameter("angle_feedback", "command_feedback_only"), rclcpp::Parameter("angles_hz", 50.0)});
+    ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+    const auto enabled = node->set_parameter(rclcpp::Parameter("angle_echo_test", true));
+    ASSERT_TRUE(enabled.successful) << enabled.reason;
+    EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("angle_echo_test", true)).successful);
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("angles_hz", 80.0)).successful);
+    srv::GetDeviceInfo::Request req;
+    req.timeout_s = 0.5;
+    auto response = call<srv::GetDeviceInfo>("get_device_info", req);
+    ASSERT_TRUE(response);
     EXPECT_FALSE(response->success);
-    EXPECT_EQ(response->error_code, "unsupported_operation");
-    EXPECT_TRUE(response->raw.empty());
-    EXPECT_TRUE(response->unit.empty());
-    EXPECT_EQ(response->header.stamp.sec, 0);
-    EXPECT_EQ(response->header.stamp.nanosec, 0u);
-    EXPECT_EQ(requests.load(), frames);
+    EXPECT_NE(response->message.find("angle_echo_test"), std::string::npos);
+    ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("angle_echo_test", false)).successful);
+    response = call<srv::GetDeviceInfo>("get_device_info", req);
+    ASSERT_TRUE(response);
+    EXPECT_TRUE(response->success) << response->message;
 }
-TEST_F(DriverTest, UnsupportedTopicCommandReturnsFailedStatusWithoutSdkId) {
-    make({rclcpp::Parameter("angles_hz", 0.0)});
-    node->configure();
-    node->activate();
-    const auto frames = requests.load();
-    bool failed = false;
-    auto subscription = client->create_subscription<msg::HandCommandStatusBatch>(
-        topic("command/status"), driver::status_qos(), [&](const msg::HandCommandStatusBatch::ConstSharedPtr &batch) {
-            for (const auto &status : batch->statuses) {
-                if (status.client_id == 4321) {
-                    failed = status.stage == msg::HandCommandStatus::STAGE_FAILED && status.command_id == 0 &&
-                             status.error_code == "unsupported_operation";
-                }
-            }
-        });
-    auto pub = client->create_publisher<msg::HandRawCommand>(topic("command/torques_limits"), driver::command_qos());
-    ASSERT_TRUE(until([&] { return pub->get_subscription_count() == 1; }));
-    msg::HandRawCommand command;
-    command.client_id = 4321;
-    command.user_sequence = 1;
-    command.raw.assign(6, 1);
-    pub->publish(command);
-    ASSERT_TRUE(until([&] { return failed; }));
-    EXPECT_EQ(requests.load(), frames);
-}
+
 TEST_F(DriverTest, DynamicRatesAndPauseAreAppliedWithoutChangingGeneration) {
     make();
     node->configure();
@@ -667,16 +637,131 @@ TEST_F(DriverTest, DynamicRatesAndPauseAreAppliedWithoutChangingGeneration) {
     EXPECT_EQ(node->get_parameter("publish_rate_hz").as_double(), 0.0);
     EXPECT_TRUE(node->set_parameter(rclcpp::Parameter("publish_rate_hz", 100.0)).successful);
 }
-TEST_F(DriverTest, ReservedParametersReturnExplicitUnsupportedError) {
+TEST_F(DriverTest, RuntimeDefaultsAndOverridesReachDirectAndDiscoveredSdkDevices) {
     make();
-    node->configure();
-    for (const auto &parameter :
-         {rclcpp::Parameter("angle_feedback", "adaptive"), rclcpp::Parameter("mailbox_capacity", int64_t(256)),
-          rclcpp::Parameter("route_queue_capacity", int64_t(256)), rclcpp::Parameter("recovery_timeout_s", 2.0)}) {
+    const auto defaults = driver::read_config(*node);
+    EXPECT_EQ(defaults.device.runtime_behavior, hand::RuntimeBehavior::kPython);
+    EXPECT_EQ(defaults.device.identity_timeout, 200ms);
+    EXPECT_FALSE(defaults.device.response_timeout);
+    EXPECT_EQ(defaults.device.recovery_attempts, 3u);
+    EXPECT_EQ(defaults.device.recovery_timeout, 5s);
+    EXPECT_EQ(defaults.device.recovery_quiet, 200ms);
+    EXPECT_TRUE(defaults.device.empty_polling_plan_disables);
+    EXPECT_EQ(defaults.angle_feedback, "adaptive");
+    EXPECT_FALSE(defaults.angle_echo_test);
+    ASSERT_EQ(defaults.polling.size(), 1u);
+    EXPECT_EQ(defaults.polling.front().angle_feedback, hand::AngleFeedbackPolicy::kAdaptive);
+    EXPECT_TRUE(node->describe_parameter("publish_joint_states").read_only);
+    const std::vector<rclcpp::Parameter> settings{
+        rclcpp::Parameter("mailbox_capacity", int64_t(8)), rclcpp::Parameter("route_queue_capacity", int64_t(24)),
+        rclcpp::Parameter("recovery_timeout_s", 3.0),      rclcpp::Parameter("transaction_timeout_s", 0.25),
+        rclcpp::Parameter("recovery_retry_delay_s", 0.5),  rclcpp::Parameter("recovery_max_attempts", int64_t(4))};
+    const auto accepted = node->set_parameters_atomically(settings);
+    ASSERT_TRUE(accepted.successful) << accepted.reason;
+    const auto next = driver::read_config(*node);
+    EXPECT_EQ(next.device.read_waiter_capacity, 8u);
+    EXPECT_EQ(next.device.route_queue_capacity, 24u);
+    EXPECT_EQ(next.device.response_timeout, 250ms);
+    EXPECT_EQ(next.runtime.read_waiter_capacity, 8u);
+    EXPECT_EQ(next.runtime.route_queue_capacity, 24u);
+    EXPECT_EQ(next.runtime.recovery_attempts, 4u);
+    EXPECT_EQ(next.runtime.recovery_timeout, 3s);
+    EXPECT_EQ(next.runtime.recovery_quiet, 500ms);
+    EXPECT_EQ(next.runtime.response_timeout, 250ms);
+    EXPECT_EQ(next.runtime.runtime_behavior, hand::RuntimeBehavior::kPython);
+    EXPECT_EQ(driver::runtime_config(next.device, hand::Model::kO30).o30_layout, hand::O30Layout::kPythonV25);
+    ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    for (const auto &parameter : settings) {
         const auto result = node->set_parameter(parameter);
         EXPECT_FALSE(result.successful);
-        EXPECT_NE(result.reason.find("unsupported_operation"), std::string::npos) << result.reason;
+        EXPECT_NE(result.reason.find("cleanup"), std::string::npos) << result.reason;
     }
+    EXPECT_EQ(transports, 0);
+}
+TEST_F(DriverTest, DynamicFeedbackAndDisabledPollingReachTheSdk) {
+    make();
+    ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+    ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+    const auto generation = sdk->get_health().connection_generation;
+    for (const auto &[name, policy] : std::map<std::string, hand::AngleFeedbackPolicy>{
+             {"query_only", hand::AngleFeedbackPolicy::kQueryOnly},
+             {"command_feedback_only", hand::AngleFeedbackPolicy::kCommandFeedbackOnly},
+             {"adaptive", hand::AngleFeedbackPolicy::kAdaptive}}) {
+        const auto result = node->set_parameter(rclcpp::Parameter("angle_feedback", name));
+        ASSERT_TRUE(result.successful) << result.reason;
+        const auto health = sdk->get_health();
+        EXPECT_EQ(health.connection_generation, generation);
+        EXPECT_TRUE(
+            std::any_of(health.channels.begin(), health.channels.end(),
+                        [expected = policy](const auto &channel) { return channel.feedback_policy == expected; }));
+    }
+    EXPECT_FALSE(node->set_parameter(rclcpp::Parameter("angle_feedback", "unknown")).successful);
+    ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("angles_hz", 0.0)).successful);
+    EXPECT_FALSE(sdk->get_health().polling_active);
+}
+TEST_F(DriverTest, ForceSelectorsRespectExplicitFieldsAndDefaultFallback) {
+    make();
+    const auto settings =
+        driver::read_config(*node, {rclcpp::Parameter("model", "l20lite"), rclcpp::Parameter("force_hz", 25.0),
+                                    rclcpp::Parameter("force_px_hz", 50.0)});
+    ASSERT_EQ(settings.polling.size(), 2u);
+    const auto &force = settings.polling.back();
+    EXPECT_EQ(force.semantic, hand::TelemetrySemantic::kForce);
+    EXPECT_EQ(force.interval, 20ms);
+    ASSERT_EQ(force.force_fields.size(), 3u);
+    EXPECT_EQ(settings.force_rates.at("fn"), 25.0);
+    EXPECT_EQ(settings.force_rates.at("fns"), 25.0);
+    EXPECT_EQ(settings.force_rates.at("px"), 50.0);
+    const auto single =
+        driver::read_config(*node, {rclcpp::Parameter("model", "l20lite"), rclcpp::Parameter("force_fn_hz", 20.0)});
+    ASSERT_EQ(single.polling.back().force_fields.size(), 1u);
+    EXPECT_EQ(single.polling.back().force_fields.front().field, "fn");
+    EXPECT_EQ(single.polling.back().force_fields.front().interval, 50ms);
+    const auto classic = driver::read_config(*node, {rclcpp::Parameter("force_hz", 20.0)});
+    EXPECT_EQ(classic.force_rates.at("fns"), 0.0);
+    EXPECT_THROW(driver::read_config(*node, {rclcpp::Parameter("force_fns_hz", 5.0)}), hand::UnsupportedOperationError);
+    EXPECT_THROW(
+        driver::read_config(*node, {rclcpp::Parameter("force_hz", 5.0), rclcpp::Parameter("force_fn_hz", 2.0)}),
+        hand::ValidationError);
+    EXPECT_EQ(transports, 0);
+}
+TEST_F(DriverTest, HopProfilesPreserveAddressTransportAndDescriptorRates) {
+    make();
+    auto profile = [&](const char *model, const char *wire) {
+        return driver::read_config(*node,
+                                   {rclcpp::Parameter("angle_mapping_path", ""), rclcpp::Parameter("model", model),
+                                    rclcpp::Parameter("protocol", "hop"), rclcpp::Parameter("hop_transport", wire),
+                                    rclcpp::Parameter("hop_request_id", int64_t(35)),
+                                    rclcpp::Parameter("force_hz", 10.0), rclcpp::Parameter("force_px_hz", 50.0)});
+    };
+    auto o30 = profile("o30", "can_fd");
+    EXPECT_EQ(o30.device.address, 35u);
+    EXPECT_EQ(o30.device.o30_layout, hand::O30Layout::kPythonV25);
+    EXPECT_EQ(o30.device.runtime_behavior, hand::RuntimeBehavior::kPython);
+    ASSERT_EQ(o30.polling.back().force_fields.size(), hand::kForceFields.size());
+    auto caps = hand::declared_capabilities(o30.device);
+    caps.observed_force_fields = caps.force_fields();
+    for (auto &field : caps.observed_force_fields) {
+        field.supported = field.name == "px" || field.name == "ft";
+    }
+    driver::resolve_polling(o30, caps);
+    ASSERT_EQ(o30.polling.back().force_fields.size(), 2u);
+    EXPECT_EQ(o30.force_rates.at("fn"), 0.0);
+    EXPECT_EQ(o30.force_rates.at("ft"), 10.0);
+    EXPECT_EQ(o30.force_rates.at("px"), 50.0);
+    const auto l6 = profile("l6", "can_fd");
+    EXPECT_EQ(l6.device.l6_protocol, hand::L6Protocol::kHopV004);
+    EXPECT_EQ(l6.device.runtime_behavior, hand::RuntimeBehavior::kNative);
+    EXPECT_TRUE(l6.polling.back().force_fields.empty());
+    EXPECT_EQ(l6.polling.back().interval, 20ms);
+    EXPECT_EQ(profile("o6", "can_fd").device.o6_protocol, hand::O6Protocol::kHopV004);
+    EXPECT_EQ(profile("o6", "can").device.o6_protocol, hand::O6Protocol::kHopV004Can);
+    EXPECT_THROW(profile("l6", "can"), hand::UnsupportedOperationError);
+    EXPECT_THROW(profile("l20", "can_fd"), hand::ValidationError);
+    EXPECT_THROW(driver::read_config(*node, {rclcpp::Parameter("hop_request_id", int64_t(1))}), hand::ValidationError);
+    EXPECT_THROW(
+        driver::read_config(*node, {rclcpp::Parameter("protocol", "hop"), rclcpp::Parameter("discover", true)}),
+        hand::ValidationError);
     EXPECT_EQ(transports, 0);
 }
 TEST_F(DriverTest, UnsupportedForceRatesCanBeDisabledButNeverRedirectedToAnotherQuery) {
@@ -851,12 +936,12 @@ TEST_F(DriverTest, UnsupportedFieldsStaySilentAndLatchedDescriptionTracksRecover
     auto sub = client->create_subscription<msg::HandDeviceDescription>(
         topic("_internal/description"), driver::metadata_qos(),
         [&](const msg::HandDeviceDescription::ConstSharedPtr &value) { description = *value; });
-    ASSERT_TRUE(until([&] { return unsupported && description.verified && field->get_publisher_count() == 1; }));
+    ASSERT_TRUE(until([&] { return unsupported && description.verified && field->get_publisher_count() == 0; }));
     EXPECT_EQ(requests.load(), frames);
     EXPECT_EQ(description.connection_generation, sdk->get_health().connection_generation);
     const auto previous_generation = description.connection_generation;
     srv::Recover::Request request;
-    request.timeout_s = 2.0;
+    request.timeout_s = 1.5;
     const auto result = call<srv::Recover>("recover", request);
     ASSERT_TRUE(result);
     ASSERT_TRUE(result->success) << result->message;
@@ -888,9 +973,14 @@ TEST_F(DriverTest, DiagnosticsExposeDecodedFaultsAndVerboseChannelMetrics) {
             }
         });
     ASSERT_TRUE(until([&] { return faults && values.count("force_fn_achieved_hz"); }));
-    EXPECT_TRUE(std::isnan(std::stod(values.at("transport_bus_errors"))));
+    EXPECT_EQ(values.at("transport_bus_errors"), "none");
+    EXPECT_EQ(values.at("channel_angles_paused"), "False");
+    EXPECT_EQ(values.at("angle_echo_test.running"), "false");
+    EXPECT_EQ(values.at("angle_echo_test.completed"), "0");
+    EXPECT_GT(std::stoull(values.at("ros_state_successes")), 0u);
+    EXPECT_EQ(values.at("discrete_queue_depth"), "0");
     EXPECT_EQ(values.at("channel_angles_command_feedback_samples"), "0");
-    EXPECT_EQ(values.at("channel_angles_feedback_policy"), "query_only");
+    EXPECT_EQ(values.at("channel_angles_feedback_policy"), "adaptive");
     EXPECT_GT(std::stod(values.at("last_successful_receive_at")), 0);
     EXPECT_EQ(values.at("unsupported_state_error_code"), "unsupported_operation");
 }

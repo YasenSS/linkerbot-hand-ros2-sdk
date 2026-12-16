@@ -1,0 +1,310 @@
+{
+  "l6": {
+    "parameters": {
+      "model": "l6",
+      "side": "left"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/force_fn",
+      "/state/stall_protection",
+      "/state/temperatures",
+      "/state/torques"
+    ],
+    "services": [
+      "/can_configuration",
+      "/clear_faults",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_limit_compensations",
+      "/get_position_kd",
+      "/get_position_kp",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/get_torque_kd",
+      "/recover",
+      "/save_parameters",
+      "/set_limit_compensations",
+      "/set_position_kd",
+      "/set_position_kp",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds",
+      "/set_torque_kd"
+    ]
+  },
+  "o6": {
+    "parameters": {
+      "model": "o6",
+      "side": "left"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/force_fn",
+      "/state/stall_protection",
+      "/state/temperatures"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_accelerations",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/recover",
+      "/save_parameters",
+      "/set_accelerations",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds"
+    ]
+  },
+  "l20lite": {
+    "parameters": {
+      "model": "l20lite",
+      "side": "left"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/force_fds",
+      "/state/force_fn",
+      "/state/force_fns",
+      "/state/force_fts",
+      "/state/force_px",
+      "/state/measured_speeds",
+      "/state/stall_protection",
+      "/state/temperatures"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_accelerations",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_sensor_info",
+      "/recover",
+      "/set_accelerations",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds"
+    ]
+  },
+  "l20": {
+    "parameters": {
+      "model": "l20",
+      "side": "left"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/measured_speeds",
+      "/state/temperatures"
+    ],
+    "services": [
+      "/can_configuration",
+      "/clear_faults",
+      "/get_device_info",
+      "/get_sensor_info",
+      "/recover"
+    ]
+  },
+  "l30": {
+    "parameters": {
+      "model": "l30",
+      "side": ""
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/force_fn",
+      "/state/measured_speeds",
+      "/state/temperatures"
+    ],
+    "services": [
+      "/calibrate",
+      "/can_configuration",
+      "/disable",
+      "/enable",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_sensor_info",
+      "/recover"
+    ]
+  },
+  "o30": {
+    "parameters": {
+      "model": "o30",
+      "side": "left"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/measured_speeds",
+      "/state/stall_protection",
+      "/state/temperatures"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/recover",
+      "/save_parameters",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents"
+    ]
+  },
+  "l6_hop_can_fd": {
+    "parameters": {
+      "model": "l6",
+      "side": "left",
+      "protocol": "hop",
+      "hop_transport": "can_fd"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/measured_speeds",
+      "/state/stall_protection",
+      "/state/temperatures",
+      "/state/torques",
+      "/state/voltages"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_accelerations",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_motion_times",
+      "/get_position_kd",
+      "/get_position_kp",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/get_torques_limits",
+      "/recover",
+      "/save_parameters",
+      "/set_accelerations",
+      "/set_motion_times",
+      "/set_position_kd",
+      "/set_position_kp",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds"
+    ]
+  },
+  "o6_hop_can_fd": {
+    "parameters": {
+      "model": "o6",
+      "side": "left",
+      "protocol": "hop",
+      "hop_transport": "can_fd"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/measured_speeds",
+      "/state/stall_protection",
+      "/state/temperatures",
+      "/state/torques",
+      "/state/voltages"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_accelerations",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_motion_times",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/get_torques_limits",
+      "/recover",
+      "/save_parameters",
+      "/set_accelerations",
+      "/set_motion_times",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds"
+    ]
+  },
+  "o6_hop_can": {
+    "parameters": {
+      "model": "o6",
+      "side": "left",
+      "protocol": "hop",
+      "hop_transport": "can"
+    },
+    "publishers": [
+      "/_internal/description",
+      "/command/status",
+      "/device_info",
+      "/diagnostics",
+      "/state/angles",
+      "/state/currents",
+      "/state/measured_speeds",
+      "/state/stall_protection",
+      "/state/temperatures",
+      "/state/torques",
+      "/state/voltages"
+    ],
+    "services": [
+      "/can_configuration",
+      "/get_configured_accelerations",
+      "/get_configured_speeds",
+      "/get_current_limits",
+      "/get_device_info",
+      "/get_motion_times",
+      "/get_sensor_info",
+      "/get_stall_protection",
+      "/get_torques_limits",
+      "/recover",
+      "/save_parameters",
+      "/set_accelerations",
+      "/set_motion_times",
+      "/set_stall_detection_times",
+      "/set_stall_hold_currents",
+      "/set_stall_thresholds"
+    ]
+  }
+}

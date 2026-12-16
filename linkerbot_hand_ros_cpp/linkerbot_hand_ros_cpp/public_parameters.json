@@ -28,11 +28,11 @@
     "type": "int"
   },
   "identity_timeout_s": {
-    "default": "1.0",
+    "default": "0.2",
     "type": "float"
   },
   "transaction_timeout_s": {
-    "default": "0.1",
+    "default": "0.0",
     "type": "float"
   },
   "shutdown_timeout_s": {
@@ -52,15 +52,15 @@
     "type": "float"
   },
   "recovery_max_attempts": {
-    "default": "1",
+    "default": "3",
     "type": "int"
   },
   "recovery_timeout_s": {
-    "default": "2.0",
+    "default": "5.0",
     "type": "float"
   },
   "recovery_retry_delay_s": {
-    "default": "0.1",
+    "default": "0.2",
     "type": "float"
   },
   "publish_rate_hz": {
@@ -76,7 +76,7 @@
     "type": "float"
   },
   "angle_feedback": {
-    "default": "query_only",
+    "default": "adaptive",
     "type": "str"
   },
   "speeds_hz": {

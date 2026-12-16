@@ -1,7 +1,8 @@
 # ROS 2 v3 接口与 C++ SDK 支持范围
 
-C++ 驱动与 Python 驱动使用同一套 `linkerbot_hand_msgs` 3.x 定义。C++ 驱动在未激活时
-也会创建业务服务和命令订阅，便于检查 ROS 图。实际调用前请检查生命周期状态和设备能力。
+C++ 驱动与 Python 驱动使用同一套 `linkerbot_hand_msgs` 3.x 定义。未配置时只提供 `~/can_configuration` 业务服务。
+配置后按机型创建管理服务和状态发布者，激活后才接受请求和订阅控制命令。
+停用时停止轮询并保留 SDK 连接，清理时关闭连接并销毁本次配置创建的 ROS 接口。
 默认节点名为 `/linkerbot_hand`，下文的 `~` 表示节点私有命名空间。
 
 ## 从 2.x 迁移
@@ -48,8 +49,8 @@ C++ 驱动与 Python 驱动使用同一套 `linkerbot_hand_msgs` 3.x 定义。C+
 | `GetDeviceInfo` | `get_device_info` | 主动读取设备身份和支持的版本信息 |
 | `GetStallProtection` | `get_stall_protection` | 在同一超时预算内读取支持的堵转配置，返回各数组、单位和最早采样时间 |
 | `GetSensorInfo` | `get_sensor_info` | 使用 SDK 能力和当前连接已知的触觉描述，返回 `connection_generation` 和 `sensors`。描述尚未就绪时可返回 `device_not_ready` |
-| `ConfigureCAN` | `can_configuration` | 当前 C++ SDK 未提供设备侧 CAN 配置接口。所有请求均返回 `success=false`，`message` 含 `unsupported_operation` |
-| `Recover` | `recover` | 重新校验身份并恢复轮询。请求的 `timeout_s` 至少等于 `shutdown_timeout_s` |
+| `ConfigureCAN` | `can_configuration` | 读取 HOP 设备配置。写入与保存前核验序列号，切换后重新核验身份。失败原因见 `message` |
+| `Recover` | `recover` | 重新校验身份并恢复轮询。与读取服务一样，需在 `shutdown_timeout_s` 内预留至少 50 ms 和请求时长 10% 中的较大值 |
 
 ## 状态、布局和诊断
 
@@ -68,25 +69,29 @@ C++ 驱动与 Python 驱动使用同一套 `linkerbot_hand_msgs` 3.x 定义。C+
 驱动用 SDK 单调时钟计算样本年龄，再从节点当前 ROS 时间减去这段时长得到采集时间。
 仿真时钟暂停或跳变时，该估算可能与采集时刻的仿真时间不同。
 
-C++ 驱动声明 15 个触觉字段话题。当前 SDK 可按型号提供 `fn`、`fns`、`ft`、`fts`、
-`fd`、`fds`、`px`。另外八个字段 `xyz`、`xs`、`ys`、`zs`、`t`、`x`、`y`、`z`
-缺少 SDK 数据源，相应的 `force_<字段>_hz` 只接受 0。对于没有可用样本的通道，
-驱动不生成占位数据。`force_hz` 与 `force_fn_hz` 或 `force_fns_hz` 不能同时为正。
+触觉字段按设备能力动态创建或撤销。SDK 可提供 `fn`、`fns`、`ft`、`fts`、
+`fd`、`fds`、`px`。通用 `force_hz` 和显式字段频率同时设置时取适用的较大值。
+`xyz`、`xs`、`ys`、`zs`、`t`、`x`、`y`、`z` 暂无 C++ 数据源，频率只接受 0。
+L20 的 C++ SDK 只声明固定的 `fn` 布局，配置阶段先标记为未发现。Python 还可由设备描述获取 `fns`。
 
-## 启动与 SDK 限制
+## 协议和机型差异
 
-- 单手驱动使用 `hand.launch.py`。开启 `discover:=true` 后，激活时只接受唯一匹配的设备。
-  多手驱动使用 `multi_hand.launch.py`，支持发现、保存部署配置和重新绑定。每个物理通道连接一只手。
-- C++ SDK 0.3 支持 L6、O6、L20Lite、L20、L30 和 O30。O20 缺少 C++ 后端。
-  O30 仅在协议版本确认为 0.0.4 时解码故障位。
-- `angle_feedback` 只支持 `query_only`。`transaction_timeout_s` 必须为正数。
-  `protocol` 和 `hop_transport` 保持空字符串，`hop_request_id=-1`、`hop_brs=false`、
-  `o30_tactile_batch_reads=true` 只保留默认配置，SDK 未提供这些覆盖选项。
-- `mailbox_capacity` 和 `route_queue_capacity` 只接受默认值 256。
-  `recovery_timeout_s` 只接受 2.0。SDK 恢复使用 `shutdown_timeout_s`。
-- `linkerbot_hand_ros_cpp.client.HandCommandClient`、`angle_command`、`angle_controller`、
-  `state_monitor` 和 `frequency_benchmark` 仅依赖 ROS 及同包客户端代码。
-  测频工具默认请求详细诊断和命令历史，缺少必需的 SDK 计数器时会报告无法验证。
+| 配置 | 验证范围和限制 |
+| --- | --- |
+| L6、O6 经典协议，L20Lite、L20、L30 | 使用 SDK 的 Python 兼容运行策略。按设备声明和实测能力开放命令、服务与反馈。L20Lite 堵转配置只有命令反馈，无主动读取服务 |
+| O30 | 使用 HOP CAN FD 和紧凑 V25 布局。按 Python 配置排除加速度、转矩限制、运动时间、堵转阈值等不适用的对象。故障位解码要求协议版本 0.0.4。触觉批量读取保持开启 |
+| L6、O6 HOP | 手工配置 `protocol=hop`，可指定 `hop_request_id`。O6 支持 `hop_transport=can` 或 `can_fd`，L6 仅支持 CAN FD。六轴 HOP 使用原生轮询，角度仅支持主动查询。两者都缺实测速度、电压、转矩流和转矩上限、运动时间部分接口 |
+| L6 HOP | 还缺加速度、位置增益和堵转保护接口。SDK 的角度原值范围为 0..65535，Python 为 0..255，不能直接复用原值目标。请按实际设备描述换算 |
+| O20、直接 RS485 | 当前 C++ SDK 无对应的完整设备后端，需使用 Python 驱动 |
+
+`~/can_configuration` 支持 HOP L6、O6 和 O30 的配置读取和校验。设备身份不完整或不匹配时拒绝写入。
+手动指定的 O6 HOP 使用支持 FD 的 SocketCAN 或 MiniCANFD 时可切换经典 CAN 与 CAN FD。
+不支持更改 BRS。保存时等待确认，丢失确认不会自动重发写入。
+
+`transaction_timeout_s=0` 使用 SDK 默认响应窗口。默认角度策略为 `adaptive`。
+`angle_echo_test` 在激活后手动开启，测试期间拒绝外部命令和管理服务，时钟回跳、连接丢失、
+续租超时或停用都会停止回传。详细诊断包含各轮询通道、触觉频率和回传测试状态。
+SDK 未提供总线错误计数和估算利用率，诊断中标记为 `none`。
 
 ## 验证边界
 
